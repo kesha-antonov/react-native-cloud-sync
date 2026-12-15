@@ -1,0 +1,39 @@
+# React Native Cloud Sync
+
+> iCloud key-value store, CloudKit, iCloud Drive and Google Drive behind one API for React Native and Expo, on iOS, Android and the web, on both architectures.
+
+`react-native-cloud-sync` exposes each cloud as a provider with the same async key-value API, plus a store facade that adds size tiering, a durable offline outbox, read fallthrough and migration between clouds. Every failure is a typed error code (ERR_NOT_SIGNED_IN, ERR_QUOTA_EXCEEDED, ERR_RATE_LIMITED, ...); `null` only means the key does not exist. React hooks ship from `react-native-cloud-sync/hooks`.
+
+Install (Expo; the config plugin sets up entitlements):
+
+```sh
+npx expo install react-native-cloud-sync
+```
+
+## Docs
+
+- [Introduction](https://kesha-antonov.com/react-native-cloud-sync): what the library does and its features
+- [Installation](https://kesha-antonov.com/react-native-cloud-sync/installation): Expo config plugin and bare React Native setup
+- [Choosing a provider](https://kesha-antonov.com/react-native-cloud-sync/choosing-a-provider): iCloud key-value, CloudKit, iCloud Drive or Google Drive
+- [iCloud key-value store](https://kesha-antonov.com/react-native-cloud-sync/providers/icloud-kv): NSUbiquitousKeyValueStore, limits and change events
+- [CloudKit](https://kesha-antonov.com/react-native-cloud-sync/providers/cloudkit): records, custom zones and CKAsset uploads, also on Android and the web
+- [iCloud Drive](https://kesha-antonov.com/react-native-cloud-sync/providers/icloud-drive): files in the user's iCloud Drive, visible in Files.app
+- [Google Drive](https://kesha-antonov.com/react-native-cloud-sync/providers/google-drive): the hidden appDataFolder on iOS, Android and the web
+- [The store facade](https://kesha-antonov.com/react-native-cloud-sync/store): one API over several providers, tiering, outbox and migration
+- [React hooks](https://kesha-antonov.com/react-native-cloud-sync/hooks): useCloudItem, useAccountStatus, usePendingWrites
+- [Error handling](https://kesha-antonov.com/react-native-cloud-sync/errors): typed error codes and when to retry
+- [Encryption](https://kesha-antonov.com/react-native-cloud-sync/encryption): what each cloud encrypts and adding your own codec
+- [Recipes](https://kesha-antonov.com/react-native-cloud-sync/recipes): backup and restore, Apple ID switches, offline-first writes
+- [API reference](https://kesha-antonov.com/react-native-cloud-sync/api): every export, option, error code and type
+- [Testing](https://kesha-antonov.com/react-native-cloud-sync/testing): fault injection with the in-memory provider in Jest
+- [Platform notes](https://kesha-antonov.com/react-native-cloud-sync/platform-notes): iOS entitlements, CloudKit on Android, web support
+- [Troubleshooting](https://kesha-antonov.com/react-native-cloud-sync/troubleshooting): common problems and what they mean
+
+## Optional
+
+- [Comparison with other libraries](https://kesha-antonov.com/react-native-cloud-sync/comparison)
+- [Example app](https://kesha-antonov.com/react-native-cloud-sync/example-app)
+- [npm package](https://www.npmjs.com/package/react-native-cloud-sync)
+- [GitHub repository](https://github.com/kesha-antonov/react-native-cloud-sync)
+- [Changelog](https://github.com/kesha-antonov/react-native-cloud-sync/blob/main/CHANGELOG.md)
+- [Author: Kesha Antonov](https://kesha-antonov.com)
