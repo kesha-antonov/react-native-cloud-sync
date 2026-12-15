@@ -17,7 +17,7 @@ const structuredData = {
   'programmingLanguage': 'TypeScript',
   'runtimePlatform': 'React Native',
   'license': 'https://spdx.org/licenses/MIT',
-  'author': { '@type': 'Person', 'name': 'Kesha Antonov', 'url': 'https://kesha-antonov.com/' },
+  'author': { '@type': 'Person', '@id': 'https://kesha-antonov.com/#person', 'name': 'Kesha Antonov', 'url': 'https://kesha-antonov.com/' },
 }
 
 // The docs pages are generated from the README and the docs folder at build
