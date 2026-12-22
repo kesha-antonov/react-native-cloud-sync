@@ -40,6 +40,12 @@ export interface AutoFlushConfig {
 const DEFAULT_INTERVAL_MS = 60_000
 
 /**
+ * How long after creation to try what an earlier run left queued. Stores are
+ * usually created at module scope, before the app has configured its providers.
+ */
+const START_DELAY_MS = 2_000
+
+/**
  * Wires `flush` to app foreground and to a timer. Returns an unsubscribe.
  *
  * Failures are swallowed on purpose: this is a background retry nobody is
@@ -58,20 +64,27 @@ export function attachAutoFlush(
     void flush().catch(() => undefined)
   }
 
+  // "While the app is in the foreground": a timer can still fire in the
+  // background (headless JS, a background fetch window), and a flush there
+  // spends the user's background budget on network nobody is waiting for.
+  // An unknown state is treated as foreground so the interval never
+  // silently stops working.
+  const flushIfActive = (): void => {
+    const state = AppState.currentState
+    if (state != null && state !== 'active' && state !== 'unknown') return
+    safeFlush()
+  }
+
+  // Launching the app is not a transition to the foreground, so without this a
+  // write queued yesterday waited for the first interval tick.
+  const startTimer = setTimeout(flushIfActive, START_DELAY_MS)
+  startTimer.unref?.()
+
   let timer: ReturnType<typeof setInterval> | null = null
   let appStateSub: { remove: () => void } | null = null
 
   if (intervalMs > 0) {
-    // "While the app is in the foreground": a timer can still fire in the
-    // background (headless JS, a background fetch window), and a flush there
-    // spends the user's background budget on network nobody is waiting for.
-    // An unknown state is treated as foreground so the interval never
-    // silently stops working.
-    timer = setInterval(() => {
-      const state = AppState.currentState
-      if (state != null && state !== 'active' && state !== 'unknown') return
-      safeFlush()
-    }, intervalMs)
+    timer = setInterval(flushIfActive, intervalMs)
     // A pending retry must never be the reason a process stays alive.
     timer.unref?.()
   }
@@ -88,6 +101,7 @@ export function attachAutoFlush(
   }
 
   return () => {
+    clearTimeout(startTimer)
     if (timer != null) clearInterval(timer)
     timer = null
     appStateSub?.remove()

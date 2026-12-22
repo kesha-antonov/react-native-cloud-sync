@@ -62,6 +62,8 @@ export interface MemoryProviderOptions {
   name?: string
   /** Quota reported by `getQuota()`. Omitted means the provider reports none. */
   quota?: { usedBytes?: number; totalBytes?: number }
+  /** What `getAccountId()` resolves. Omitted means it cannot tell, so null. */
+  accountId?: string | null
 }
 
 /** A provider name other than the four built in. Used to type custom doubles. */
@@ -82,6 +84,8 @@ export interface MemoryProvider extends CloudProvider {
   emitAccountChange: (e: Partial<AccountChangeEvent>) => void
   /** Flip what `isAvailable()` reports, to simulate signing out mid-session. */
   setAvailable: (value: boolean) => void
+  /** Change what `getAccountId()` resolves, without firing an account event. */
+  setAccountId: (value: string | null) => void
   /** How many times each operation has been called. */
   readonly calls: Readonly<Record<FaultOp, number>>
   /** How many times the store asked this provider to drop cached state. */
@@ -115,6 +119,7 @@ export function createMemoryProvider(options: MemoryProviderOptions = {}): Memor
   let faults: Partial<Record<FaultOp, Fault>> = { ...options.faults }
   let accountStatus: AccountStatus = options.accountStatus ?? 'available'
   let available = options.available ?? true
+  let accountId = options.accountId ?? null
   let cacheClears = 0
   const latencyMs = options.latencyMs ?? 0
 
@@ -236,6 +241,8 @@ export function createMemoryProvider(options: MemoryProviderOptions = {}): Memor
           : { ...options.quota, provider: NAME_FOR_THIS }
       ),
 
+    getAccountId: () => Promise.resolve(accountId),
+
     clearCaches: () => {
       cacheClears += 1
     },
@@ -264,12 +271,17 @@ export function createMemoryProvider(options: MemoryProviderOptions = {}): Memor
       accountListeners.clear()
       accountStatus = 'available'
       available = options.available ?? true
+      accountId = options.accountId ?? null
       cacheClears = 0
       for (const k of Object.keys(calls) as FaultOp[]) calls[k] = 0
     },
 
     setAvailable: (value: boolean) => {
       available = value
+    },
+
+    setAccountId: (value: string | null) => {
+      accountId = value
     },
 
     setFault: (op: FaultOp, fault: Fault | null) => {

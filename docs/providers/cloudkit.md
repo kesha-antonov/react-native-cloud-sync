@@ -69,11 +69,18 @@ configureCloudKit({
   apiToken: CLOUDKIT_CLIENT_TOKEN,
   environment: 'production',
   getAuthToken: () => secureStore.get('ckWebAuthToken'),
+  onAuthTokenChanged: token => secureStore.set('ckWebAuthToken', token),
   onAuthExpired: () => promptAppleSignIn(),
 })
 ```
 
 A Client token grants only what the signed-in user can already do, so it is safe to ship in the app binary. A server-to-server private key is not.
+
+### Saving the token as it changes
+
+CloudKit accepts each `ckWebAuthToken` [for one round trip][ckauth] and returns its replacement with the response. The client switches to the new token by itself, and sends requests one at a time so that no two of them spend the same token.
+
+Save the token from `onAuthTokenChanged` to the place `getAuthToken` reads. Without that, the saved token is already spent on the next launch and the user has to sign in again. The next request waits for the promise you return, so don't call the provider from inside the callback.
 
 ### Getting a `ckWebAuthToken`
 
@@ -214,7 +221,7 @@ Natively you get all five [`CKAccountStatus`][ckstatus] states:
 
 Without a [declared container](#setup-on-apple-platforms), `getAccountStatus()` rejects with `ERR_CONTAINER_MISCONFIGURED` and `isAvailable()` resolves false.
 
-REST has no account-status endpoint: `getAccountStatus()` reports `available` once `configureCloudKit` has been called, `noAccount` before.
+REST has no account-status endpoint: `getAccountStatus()` reports `available` while there is a web auth token, `noAccount` otherwise.
 
 ## Errors specific to CloudKit
 
@@ -229,13 +236,14 @@ When a single-record native write or fetch fails inside a `partialFailure`, you 
 ## Events
 
 ```ts
-cloudKit.onRemoteChange(({ keys, reason }) => reload(keys))
-cloudKit.onAccountChange(({ identityChanged }) => {
+cloudKit.onAccountChange?.(({ identityChanged }) => {
   if (identityChanged) clearUserScopedCaches()
 })
 ```
 
-Native only; REST has no push channel without APNs. Elsewhere both are no-ops, not errors, so the same code runs everywhere.
+Native only; elsewhere the subscription is a no-op, not an error, so the same code runs everywhere. `identityChanged` is true when another iCloud user signed in.
+
+`cloudKit.onRemoteChange` is `undefined` on every platform: see [account switches](../store.md#account-switches).
 
 ## The constraint on Android and web
 
@@ -264,16 +272,16 @@ The REST path needs no crypto (two query parameters on a `fetch`), so it avoids 
 
 ## Batching
 
-Over REST, `/records/lookup` and `/records/modify` take arrays, so the store's [batch operations](../store.md#batch-operations) are real batches:
+The store's [batch operations](../store.md#batch-operations) are real batches on both paths:
 
 ```ts
 await store.multiGet(['a', 'b', 'c'])     // one request
-await store.multiSet(entries)             // one request per 200 records
+await store.multiSet(entries)             // one request per 200 records, or per 2 MB
 ```
 
-Batched writes use `atomic: false`: a batch is a convenience, not a transaction, so one oversized record does not discard the other 199. Per-record failures are raised, not swallowed.
+Batched writes use `atomic: false`: a batch is a convenience, not a transaction, so one oversized record does not discard the other 199. Records that failed are listed in the error's [`failures`](../errors.md#batches).
 
-Natively the calls loop; `CKModifyRecordsOperation` already coalesces on its own schedule.
+Natively a batch is one CloudKit operation per 400 records or 1.5 MB, split further when CloudKit says it is too large. Reads ask for the value alone, so an [asset](#assets) stored on the same record is not downloaded with it.
 
 ## Concurrent writes
 

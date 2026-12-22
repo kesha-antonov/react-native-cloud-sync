@@ -292,7 +292,7 @@ describe('the outbox does not grow without limit', () => {
   it('gives up on an entry that has failed too many times', async () => {
     const dropped: DroppedWrite[] = []
     const mem = createMemoryProvider({
-      faults: { setItem: { code: ErrorCode.NETWORK_UNAVAILABLE } },
+      faults: { setItem: { code: ErrorCode.TIMEOUT } },
     })
     const { store } = withProviders([mem], {
       outboxMaxAttempts: 2,

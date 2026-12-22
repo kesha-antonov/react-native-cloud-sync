@@ -1,3 +1,5 @@
+import { AppState } from 'react-native'
+
 import { getGoogleDriveClient, isGoogleDriveConfigured } from '../config'
 import { GoogleDriveClient, type GoogleDriveConfig } from '../internal/googleDriveRest'
 import { normalizeError } from '../errors'
@@ -43,8 +45,10 @@ function makeDriveProvider(
       }
     },
 
-    getAccountStatus: (): Promise<AccountStatus> =>
-      Promise.resolve(isConfigured() ? 'available' : 'noAccount'),
+    getAccountStatus: async (): Promise<AccountStatus> =>
+      isConfigured() && await getClient().hasToken() ? 'available' : 'noAccount',
+
+    getAccountId: async () => isConfigured() ? await getClient().getAccountId() : null,
 
     getItem: async (key: string) => {
       try {
@@ -58,6 +62,38 @@ function makeDriveProvider(
     getItemWithMeta: async (key: string) => {
       try {
         return await getClient().getItemWithMeta(key)
+      }
+      catch (e) {
+        throw normalizeError(e, name)
+      }
+    },
+
+    /**
+     * Drive has no batch endpoint for content, so these still transfer one file
+     * per key, a few at a time. What they save is the lookup before each one:
+     * names resolve to file ids together, one listing per 50 keys.
+     */
+    multiGet: async (keys: string[]) => {
+      try {
+        return await getClient().getItems(keys)
+      }
+      catch (e) {
+        throw normalizeError(e, name)
+      }
+    },
+
+    multiSet: async (entries: [string, string][]) => {
+      try {
+        await getClient().setItems(entries)
+      }
+      catch (e) {
+        throw normalizeError(e, name)
+      }
+    },
+
+    multiRemove: async (keys: string[]) => {
+      try {
+        await getClient().removeItems(keys)
       }
       catch (e) {
         throw normalizeError(e, name)
@@ -123,14 +159,6 @@ function makeDriveProvider(
       }
     },
 
-    // Deliberately no multiGet/multiSet: Drive stores one file per key and has
-    // no batch endpoint for content (the JSON-RPC batch endpoint was retired in
-    // 2020 and never carried media bodies). Advertising a batch API that
-    // secretly looped would hide N round trips behind a call that looks like
-    // one, so the store's own sequential fallback is used - same cost, honest
-    // about it. `multiGetWithMeta` above is the exception because it really
-    // does save requests: the per-key listing, not the download.
-
     clearCaches: () => {
       // Memoised file ids belong to the account that was signed in when they
       // were recorded. Handing them to the next user is a cross-account leak.
@@ -170,6 +198,8 @@ function makeDriveProvider(
   const changeListeners = new Set<(e: RemoteChangeEvent) => void>()
   let timer: ReturnType<typeof setInterval> | null = null
   let cursor: string | null = null
+  /** The client the cursor came from. Another one may be another account's. */
+  let cursorClient: GoogleDriveClient | null = null
   let polling = false
   /**
    * Bumped on every stop, so a poll that was already in flight when watching
@@ -179,7 +209,9 @@ function makeDriveProvider(
   let generation = 0
 
   function startWatching(): void {
-    if (timer != null || !isConfigured()) return
+    // Not configured yet is fine: `poll` waits for it. Giving up here left a
+    // listener added before `configureGoogleDrive` subscribed to nothing.
+    if (timer != null) return
 
     // Take the starting cursor now, not one interval later: anything another
     // device wrote between subscribing and the first tick would otherwise land
@@ -204,11 +236,18 @@ function makeDriveProvider(
     // Skip rather than queue: a poll that outruns its interval on a slow link
     // would otherwise pile up requests behind it.
     if (polling || !isConfigured()) return
+    // Nobody is looking. The cursor stays, so the first poll back in the
+    // foreground reports everything that happened meanwhile.
+    if (AppState?.currentState === 'background') return
     polling = true
     const started = generation
 
     try {
       const client = getClient()
+      if (client !== cursorClient) {
+        cursor = null
+        cursorClient = client
+      }
       if (cursor == null) {
         // First tick only establishes the starting cursor. Reporting everything
         // that ever happened as "just changed" would make every subscriber
@@ -224,7 +263,15 @@ function makeDriveProvider(
       if (names.length === 0) return
 
       const event: RemoteChangeEvent = { keys: names, reason: 'serverChange', provider: name }
-      for (const l of changeListeners) l(event)
+      for (const l of [...changeListeners])
+        try {
+          l(event)
+        }
+        catch (e) {
+          // The cursor has moved on, so the listeners after this one would
+          // never hear about these changes again.
+          console.error('[RNCloudSync] An onRemoteChange listener threw.', e)
+        }
     }
     catch {
       // A failed poll is not the app's problem: the next tick tries again, and
@@ -232,6 +279,9 @@ function makeDriveProvider(
     }
     finally {
       polling = false
+      // Watching restarted while this poll ran, and the restart found it busy.
+      // Without a cursor now, changes until the next tick would go unreported.
+      if (started !== generation && timer != null) void poll()
     }
   }
 

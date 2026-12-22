@@ -285,6 +285,42 @@ RCT_EXPORT_METHOD(kvRemoveItem:(NSString *)key resolver:(RCTPromiseResolveBlock)
 }
 #endif
 
+- (void)kvGetItems:(NSArray<NSString *> *)keys resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared kvGetItems:keys resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(kvGetItems:(NSArray<NSString *> *)keys resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self kvGetItems:keys resolve:resolve reject:reject];
+}
+#endif
+
+- (void)kvSetItems:(NSArray<NSString *> *)keys values:(NSArray<NSString *> *)values resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared kvSetItems:keys values:values resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(kvSetItems:(NSArray<NSString *> *)keys values:(NSArray<NSString *> *)values resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self kvSetItems:keys values:values resolve:resolve reject:reject];
+}
+#endif
+
+- (void)kvRemoveItems:(NSArray<NSString *> *)keys resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared kvRemoveItems:keys resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(kvRemoveItems:(NSArray<NSString *> *)keys resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self kvRemoveItems:keys resolve:resolve reject:reject];
+}
+#endif
+
 - (void)kvGetAllKeys:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
     [CloudSyncImpl.shared kvGetAllKeysWithResolve:resolve reject:reject];
@@ -366,6 +402,54 @@ RCT_EXPORT_METHOD(ckSaveRecord:(NSString *)recordType recordName:(NSString *)rec
 RCT_EXPORT_METHOD(ckDeleteRecord:(NSString *)recordName zoneName:(NSString *)zoneName resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
     [self ckDeleteRecord:recordName zoneName:zoneName resolve:resolve reject:reject];
+}
+#endif
+
+- (void)ckGetUserId:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared ckGetUserIdWithResolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(ckGetUserId:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self ckGetUserId:resolve reject:reject];
+}
+#endif
+
+- (void)ckGetRecords:(NSString *)recordType recordNames:(NSArray<NSString *> *)recordNames zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared ckGetRecords:recordType recordNames:recordNames zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(ckGetRecords:(NSString *)recordType recordNames:(NSArray<NSString *> *)recordNames zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self ckGetRecords:recordType recordNames:recordNames zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
+}
+#endif
+
+- (void)ckSaveRecords:(NSString *)recordType recordNames:(NSArray<NSString *> *)recordNames values:(NSArray<NSString *> *)values zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared ckSaveRecords:recordType recordNames:recordNames values:values zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(ckSaveRecords:(NSString *)recordType recordNames:(NSArray<NSString *> *)recordNames values:(NSArray<NSString *> *)values zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self ckSaveRecords:recordType recordNames:recordNames values:values zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
+}
+#endif
+
+- (void)ckDeleteRecords:(NSArray<NSString *> *)recordNames zoneName:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared ckDeleteRecords:recordNames zoneName:zoneName resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(ckDeleteRecords:(NSArray<NSString *> *)recordNames zoneName:(NSString *)zoneName resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self ckDeleteRecords:recordNames zoneName:zoneName resolve:resolve reject:reject];
 }
 #endif
 

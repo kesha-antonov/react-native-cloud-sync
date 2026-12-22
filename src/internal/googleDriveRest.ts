@@ -1,6 +1,15 @@
-import { CloudSyncError, ErrorCode, isCancelled } from '../errors'
+import {
+  batchError,
+  type BatchFailure,
+  CloudSyncError,
+  ErrorCode,
+  isCancelled,
+  isCloudSyncError,
+  normalizeError,
+} from '../errors'
+import { chunk, mapLimit, READ_CONCURRENCY, WRITE_CONCURRENCY } from './concurrency'
 import { clampRetryAfterMs } from './records'
-import { throwIfAborted, withTimeout, type AbortLike } from './timeout'
+import { abortableRequest, throwIfAborted, type AbortLike } from './timeout'
 
 /**
  * Google Drive `appDataFolder` REST client.
@@ -82,6 +91,19 @@ export interface GoogleDriveUploadSession {
    *  that has since changed size would corrupt it, so a mismatch is treated
    *  as "start fresh" rather than resumed. */
   size: number
+  /**
+   * How many bytes from the start of the file {@link hash} covers. Always at
+   * least as many as were sent.
+   */
+  hashedBytes: number
+  /**
+   * Fingerprint of those bytes. A file edited in place keeps its size - a
+   * SQLite database does - and resuming into it would upload the beginning of
+   * one version and the end of another.
+   */
+  hash: number
+  /** The Google account it belongs to. A session with none is not resumed. */
+  accountId?: string
 }
 
 /**
@@ -100,6 +122,13 @@ const ABOUT_URL = 'https://www.googleapis.com/drive/v3/about'
 const CHANGES_URL = 'https://www.googleapis.com/drive/v3/changes'
 const DEFAULT_CHUNK_BYTES = 8 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 60_000
+/** How many of this client's own deletes to recognise in the change feed. */
+const MAX_OWN_DELETES = 5000
+/** Whole-file downloads to start before giving up on a file that keeps changing. */
+const MAX_DOWNLOAD_ATTEMPTS = 3
+
+/** Chunks in a row that may leave an upload no further along before it is given up. */
+const MAX_STALLED_CHUNKS = 5
 
 /** A local file `uploadFile` reads from, in fixed-size pieces. */
 export interface DriveChunkSource {
@@ -136,6 +165,8 @@ export interface GoogleDriveFileAdapter {
   appendChunk: (uri: string, base64: string) => Promise<void>
 }
 
+interface ItemWithVersion { value: string; modifiedAt?: number; version?: string }
+
 interface DriveFile {
   id: string
   name: string
@@ -144,6 +175,23 @@ interface DriveFile {
   /** Drive's version counter. Increments on every server-side change to the
    *  file, not just content - a rename bumps it too. */
   version?: string
+}
+
+interface DriveChange {
+  fileId?: string
+  removed?: boolean
+  file?: { id?: string; name?: string; trashed?: boolean; version?: string }
+}
+
+/** Versions count per file, so two files with one name can both be at version 1. */
+function versionOf(fileId: string, version: string): string {
+  return `${fileId}\u0000${version}`
+}
+
+/** The size of the whole file from a `Content-Range` such as `bytes 0-99/1234`, if it says. */
+function fullSize(contentRange: string | null | undefined): number | null {
+  const size = /\/(\d+)$/.exec(contentRange ?? '')?.[1]
+  return size == null ? null : Number(size)
 }
 
 /** The `fields` mask every listing uses, so a read also learns modification time. */
@@ -187,6 +235,45 @@ const DRIVE_UPLOAD_URL = /^https:\/\/[a-z0-9-]+\.googleapis\.com\/upload\//
 
 function isTrustedDriveUrl(url: string): boolean {
   return url.startsWith(DRIVE_API_PREFIX) || DRIVE_UPLOAD_URL.test(url)
+}
+
+/** What a resumable PUT answered: finished (with the file id), or how much Drive has. */
+async function readUploadStatus(
+  res: Response
+): Promise<{ complete: true; id?: string } | { complete: false; persisted?: number }> {
+  if (res.status === 308) return { complete: false, persisted: parsePersistedRange(res.headers.get('Range')) }
+  return { complete: true, id: (await readJsonIfAny<{ id?: string }>(res))?.id }
+}
+
+async function readJson<T>(res: Response): Promise<T> {
+  try {
+    return (await res.json()) as T
+  }
+  catch (e) {
+    if (!(e instanceof SyntaxError)) throw e
+    throw new CloudSyncError(
+      ErrorCode.UNKNOWN,
+      '[RNCloudSync] Google Drive returned a response that is not JSON.',
+      { provider: 'googleDrive', cause: e }
+    )
+  }
+}
+
+/** For a write that has already succeeded: a missing or odd body does not undo it. */
+async function readJsonIfAny<T>(res: Response): Promise<T | null> {
+  return (await res.json().catch(() => null)) as T | null
+}
+
+const readText = (res: Response): Promise<string> => res.text()
+const readNothing = (): Promise<void> => Promise.resolve()
+
+/** 32-bit FNV-1a, continued from `hash`. Tells file versions apart; not a security measure. */
+const HASH_START = 0x811c9dc5
+
+function continueHash(hash: number, bytes: Uint8Array, from = 0): number {
+  let h = hash
+  for (let i = from; i < bytes.length; i += 1) h = Math.imul(h ^ bytes[i], 0x01000193)
+  return h >>> 0
 }
 
 /** A path segment for a server-issued file id. */
@@ -238,6 +325,15 @@ function escapeQueryLiteral(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, '\\\'')
 }
 
+/** 403 reasons that pass with time, unlike a missing permission or a full Drive. */
+const RATE_LIMIT_REASONS = new Set(['userRateLimitExceeded', 'rateLimitExceeded', 'dailyLimitExceeded'])
+
+function addTo(byName: Map<string, DriveFile[]>, file: DriveFile): void {
+  const group = byName.get(file.name)
+  if (group == null) byName.set(file.name, [file])
+  else group.push(file)
+}
+
 /** True for the 404 the client tags when a file id no longer resolves. */
 function isNotFound(e: unknown): boolean {
   return e instanceof CloudSyncError && e.serverErrorCode === 'NOT_FOUND'
@@ -275,6 +371,18 @@ export class GoogleDriveClient {
    */
   private readonly metaCache = new Map<string, { modifiedAt?: number; version?: string }>()
   private readonly chunkBytes: number
+  /** Settles when the last write queued for a name has finished. See {@link inOrder}. */
+  private readonly writes = new Map<string, Promise<void>>()
+  /**
+   * id -> name of every file seen. Unlike {@link idCache} it outlives a change
+   * to the file: a deletion elsewhere is reported by id alone.
+   */
+  private readonly nameById = new Map<string, string>()
+  /** name -> the file and version this client's own last write produced, so polling does not report it back. */
+  private readonly ownVersions = new Map<string, string>()
+  /** Ids of files this client deleted, for the same reason. */
+  private readonly ownDeletes = new Set<string>()
+  private account: { token: string; id: Promise<string | null> } | null = null
 
   constructor(config: GoogleDriveConfig) {
     this.config = config
@@ -301,8 +409,16 @@ export class GoogleDriveClient {
    * `extraOkStatuses` is for the resumable-upload protocol, where 308 ("Resume
    * Incomplete") is an expected, successful outcome rather than an error - the
    * caller inspects the response itself rather than getting a thrown rejection.
+   *
+   * `read` turns the response into the result, within the same timeout: headers
+   * arriving say nothing about the body following them.
    */
-  private async request(url: string, init: RequestInit, extraOkStatuses: number[] = []): Promise<Response> {
+  private async request<T>(
+    url: string,
+    init: RequestInit,
+    read: (res: Response) => Promise<T>,
+    extraOkStatuses: number[] = []
+  ): Promise<T> {
     // Checked before the token is even fetched, so it can never be attached to
     // a request bound anywhere else.
     if (!isTrustedDriveUrl(url))
@@ -317,12 +433,25 @@ export class GoogleDriveClient {
     headers.set('Authorization', `Bearer ${token}`)
 
     let res: Response
+    let reason: string | undefined
     try {
-      res = await withTimeout(
-        this.fetch(url, { ...init, headers }),
+      const outcome = await abortableRequest(
+        async (abort) => {
+          const response = await this.fetch(url, { ...init, headers, ...abort })
+          if (response.ok || extraOkStatuses.includes(response.status))
+            return { ok: true as const, value: await read(response) }
+          return {
+            ok: false as const,
+            response,
+            reason: response.status === 403 ? await this.driveErrorReason(response) : undefined,
+          }
+        },
         this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         'googleDrive'
       )
+      if (outcome.ok) return outcome.value
+      res = outcome.response
+      reason = outcome.reason
     }
     catch (e) {
       // A timeout is already classified and retryable; re-wrapping it as a
@@ -335,10 +464,8 @@ export class GoogleDriveClient {
       )
     }
 
-    if (res.ok || extraOkStatuses.includes(res.status)) return res
-
     if (res.status === 401) {
-      await this.config.onAuthExpired?.()
+      await this.handleAuthExpired()
       throw new CloudSyncError(
         ErrorCode.AUTH_EXPIRED,
         '[RNCloudSync] Google Drive returned HTTP 401; the access token is not valid.',
@@ -351,22 +478,20 @@ export class GoogleDriveClient {
       // Quota-exceeded in particular is NOT the 507 a WebDAV-flavoured API might
       // use; Drive documents it as 403 `storageQuotaExceeded`, so treating it as
       // an auth failure (and wrongly prompting reconnect) is the wrong default.
-      const reason = await this.driveErrorReason(res)
-
       if (reason === 'storageQuotaExceeded')
         throw new CloudSyncError(
           ErrorCode.QUOTA_EXCEEDED,
           '[RNCloudSync] Google Drive storage quota exceeded.',
           { provider: 'googleDrive' }
         )
-      if (reason === 'userRateLimitExceeded' || reason === 'rateLimitExceeded')
+      if (reason != null && RATE_LIMIT_REASONS.has(reason))
         throw new CloudSyncError(
           ErrorCode.RATE_LIMITED,
           '[RNCloudSync] Google Drive rate limited the request.',
-          { provider: 'googleDrive' }
+          { provider: 'googleDrive', retryAfterMs: retryAfterMs(res) }
         )
 
-      await this.config.onAuthExpired?.()
+      await this.handleAuthExpired()
       throw new CloudSyncError(
         ErrorCode.AUTH_EXPIRED,
         '[RNCloudSync] Google Drive returned HTTP 403; the access token is not valid or lacks permission.',
@@ -385,7 +510,7 @@ export class GoogleDriveClient {
         }
       )
 
-    if (res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
+    if (res.status === 408 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
       // Google documents every one of these as transient ("backend error") and
       // asks clients to back off and retry - for a resumable upload, to query
       // the offset and resume. Reporting them as a permanent UNKNOWN made the
@@ -413,8 +538,18 @@ export class GoogleDriveClient {
     throw new CloudSyncError(
       ErrorCode.UNKNOWN,
       `[RNCloudSync] Google Drive returned HTTP ${res.status}.`,
-      { provider: 'googleDrive' }
+      { provider: 'googleDrive', serverErrorCode: `HTTP_${res.status}` }
     )
+  }
+
+  private async handleAuthExpired(): Promise<void> {
+    try {
+      await this.config.onAuthExpired?.()
+    }
+    catch (e) {
+      // The caller needs to hear that auth expired, not that the prompt failed.
+      console.error('[RNCloudSync] onAuthExpired threw.', e)
+    }
   }
 
   /**
@@ -444,6 +579,11 @@ export class GoogleDriveClient {
       const cached = this.idCache.get(name)
       if (cached != null) return cached
     }
+    return (await this.findFile(name))?.id ?? null
+  }
+
+  /** Lists the name afresh and returns the file it stands for, or null if absent. */
+  private async findFile(name: string): Promise<DriveFile | null> {
     this.idCache.delete(name)
 
     // Scope the query server-side. Escaping matters: an apostrophe in a key
@@ -453,9 +593,9 @@ export class GoogleDriveClient {
     const q = encodeURIComponent(`name='${escapeQueryLiteral(name)}' and trashed=false`)
     const url = `${FILES_URL}?spaces=appDataFolder&q=${q}&fields=files(${FILE_FIELDS})&pageSize=10`
 
-    const res = await this.request(url, { method: 'GET' })
-    const json = (await res.json()) as { files?: DriveFile[] }
+    const json = await this.request(url, { method: 'GET' }, readJson<{ files?: DriveFile[] }>)
     const matches = (json.files ?? []).filter(f => f.name === name)
+    for (const file of matches) this.nameById.set(file.id, file.name)
 
     if (matches.length === 0) {
       this.metaCache.delete(name)
@@ -464,7 +604,7 @@ export class GoogleDriveClient {
 
     const file = matches.length === 1 ? matches[0] : this.pickAmongDuplicates(name, matches)
     this.remember(file)
-    return file.id
+    return file
   }
 
   /**
@@ -497,30 +637,21 @@ export class GoogleDriveClient {
   }
 
   /** Records what a listing told us about a file, ids and metadata together. */
-  private remember(file: DriveFile): void {
+  private remember(file: DriveFile): { modifiedAt?: number; version?: string } {
     this.idCache.set(file.name, file.id)
+    this.nameById.set(file.id, file.name)
     const parsed = file.modifiedTime == null ? Number.NaN : Date.parse(file.modifiedTime)
-    this.metaCache.set(file.name, {
-      modifiedAt: Number.isNaN(parsed) ? undefined : parsed,
-      version: file.version,
-    })
+    const meta = { modifiedAt: Number.isNaN(parsed) ? undefined : parsed, version: file.version }
+    this.metaCache.set(file.name, meta)
+    return meta
   }
 
   async getItem(name: string): Promise<string | null> {
-    return await this.readItem(name, false)
-  }
-
-  /**
-   * `refresh` skips the memoised id and lists the name again, which is also
-   * what refreshes the cached metadata.
-   */
-  private async readItem(name: string, refresh: boolean): Promise<string | null> {
-    const id = await this.findFileId(name, refresh)
+    const id = await this.findFileId(name)
     if (id == null) return null
 
     try {
-      const res = await this.request(`${FILES_URL}/${idPath(id)}?alt=media`, { method: 'GET' })
-      return await res.text()
+      return await this.download(id)
     }
     catch (e) {
       if (!isNotFound(e)) throw e
@@ -532,8 +663,11 @@ export class GoogleDriveClient {
     const fresh = await this.findFileId(name, true)
     if (fresh == null) return null
 
-    const res = await this.request(`${FILES_URL}/${idPath(fresh)}?alt=media`, { method: 'GET' })
-    return await res.text()
+    return await this.download(fresh)
+  }
+
+  private download(id: string): Promise<string> {
+    return this.request(`${FILES_URL}/${idPath(id)}?alt=media`, { method: 'GET' }, readText)
   }
 
   /**
@@ -551,88 +685,131 @@ export class GoogleDriveClient {
     // which can be arbitrarily old once another device has written - and a
     // stale `modifiedAt` is exactly what makes a modified-time resolver rank
     // a newer copy below an older one. One extra request is the price.
-    const value = await this.readItem(name, true)
-    if (value == null) return null
-    const meta = this.metaCache.get(name)
-    return { value, modifiedAt: meta?.modifiedAt, version: meta?.version }
+    // The metadata is the listing's own, not whatever the cache holds after the
+    // download: a write finishing meanwhile would lend this value its timestamp.
+    for (let attempt = 0; ; attempt += 1) {
+      const file = await this.findFile(name)
+      if (file == null) return null
+      const meta = this.remember(file)
+      try {
+        return { value: await this.download(file.id), ...meta }
+      }
+      catch (e) {
+        // Deleted between the two requests, perhaps to be created anew.
+        if (!isNotFound(e) || attempt > 0) throw e
+      }
+    }
   }
 
   /**
-   * {@link getItemWithMeta} for many names, with the metadata from one listing
-   * per batch of names rather than one per name.
-   *
-   * Drive has no batch endpoint for content, so each value is still its own
-   * download - but the id lookup, which is also where `modifiedTime` comes
-   * from, collapses into `(name='a' or name='b' ...)` queries. Results line up
-   * with `names`; a name with no file is `null`.
+   * Every file carrying one of `names`, one listing per {@link NAMES_PER_QUERY}
+   * names. Names with no file are absent from the result.
    */
-  async getItemsWithMeta(
-    names: string[]
-  ): Promise<({ value: string; modifiedAt?: number; version?: string } | null)[]> {
+  private async listByName(names: string[]): Promise<Map<string, DriveFile[]>> {
+    const byName = new Map<string, DriveFile[]>()
+    await mapLimit(chunk(names, NAMES_PER_QUERY), READ_CONCURRENCY, async (batch) => {
+      const clause = batch.map(n => `name='${escapeQueryLiteral(n)}'`).join(' or ')
+      const wanted = new Set(batch)
+      for (const f of await this.listFiles(`(${clause}) and trashed=false`))
+        // `name=` is exact server-side, but filter anyway, as `findFileId` does.
+        if (wanted.has(f.name)) addTo(byName, f)
+    })
+    return byName
+  }
+
+  /** Every page of one listing. */
+  private async listFiles(q: string): Promise<DriveFile[]> {
+    const files: DriveFile[] = []
+    let pageToken: string | undefined
+    do {
+      const params = new URLSearchParams({
+        spaces: 'appDataFolder',
+        q,
+        fields: `nextPageToken,files(${FILE_FIELDS})`,
+        // The maximum. The default of 100 took ten requests per 1000 keys.
+        pageSize: '1000',
+      })
+      if (pageToken != null) params.set('pageToken', pageToken)
+      const json = await this.request(
+        `${FILES_URL}?${params.toString()}`,
+        { method: 'GET' },
+        readJson<{ files?: DriveFile[]; nextPageToken?: string }>
+      )
+      for (const file of json.files ?? []) {
+        this.nameById.set(file.id, file.name)
+        files.push(file)
+      }
+      pageToken = json.nextPageToken
+    } while (pageToken != null)
+    return files
+  }
+
+  /**
+   * Looks up the ids of all names not memoised yet, together. Returns the names
+   * found to have no file, so that nobody has to ask for them again one by one.
+   */
+  private async resolveIds(names: string[]): Promise<Set<string>> {
+    const unknown = [...new Set(names)].filter(n => !this.idCache.has(n))
+    if (unknown.length < 2) return new Set()
+    // A write under way may be creating the file right now.
+    const quiet = unknown.filter(n => !this.writes.has(n))
+    const listed = await this.listByName(unknown)
+    for (const [name, files] of listed)
+      // With `onDuplicateName: 'error'` the lookup for that one name raises it.
+      if (files.length === 1 || this.config.onDuplicateName !== 'error')
+        this.remember(files.length === 1 ? files[0] : this.pickAmongDuplicates(name, files))
+    return new Set(quiet.filter(n => !listed.has(n)))
+  }
+
+  /**
+   * Values of many names. Drive has no batch endpoint for content, so each is
+   * its own download, a few at a time - but the lookups collapse into one
+   * listing per {@link NAMES_PER_QUERY} names, and ids already known skip it.
+   */
+  async getItems(names: string[]): Promise<(string | null)[]> {
+    const wanted = [...new Set(names)]
+    const absent = await this.resolveIds(wanted)
+    const values = await mapLimit(
+      wanted, READ_CONCURRENCY, async name => (absent.has(name) ? null : await this.getItem(name))
+    )
+    const byName = new Map(wanted.map((name, i) => [name, values[i]]))
+    return names.map(n => byName.get(n) ?? null)
+  }
+
+  /**
+   * {@link getItems} with modification times. Always lists afresh, for the
+   * reason {@link getItemWithMeta} does. Results line up with `names`; a name
+   * with no file is `null`.
+   */
+  async getItemsWithMeta(names: string[]): Promise<(ItemWithVersion | null)[]> {
     if (names.length === 0) return []
 
     const wanted = [...new Set(names)]
-    const byName = new Map<string, DriveFile[]>()
+    const listed = await this.listByName(wanted)
 
-    for (let i = 0; i < wanted.length; i += NAMES_PER_QUERY) {
-      const batch = wanted.slice(i, i + NAMES_PER_QUERY)
-      const clause = batch.map(n => `name='${escapeQueryLiteral(n)}'`).join(' or ')
-      let pageToken: string | undefined
-      do {
-        const params = new URLSearchParams({
-          spaces: 'appDataFolder',
-          q: `(${clause}) and trashed=false`,
-          fields: `nextPageToken,files(${FILE_FIELDS})`,
-          pageSize: '1000',
-        })
-        if (pageToken != null) params.set('pageToken', pageToken)
-        const res = await this.request(`${FILES_URL}?${params.toString()}`, { method: 'GET' })
-        const json = (await res.json()) as { files?: DriveFile[]; nextPageToken?: string }
-        for (const f of json.files ?? []) {
-          // `name=` is exact server-side, but filter anyway, as `findFileId` does.
-          if (!batch.includes(f.name)) continue
-          const group = byName.get(f.name)
-          if (group == null) byName.set(f.name, [f])
-          else group.push(f)
-        }
-        pageToken = json.nextPageToken
-      } while (pageToken != null)
-    }
-
-    const results = new Map<string, { value: string; modifiedAt?: number; version?: string } | null>()
-    for (const name of wanted) {
-      const files = byName.get(name)
+    const items = await mapLimit(wanted, READ_CONCURRENCY, async (name): Promise<ItemWithVersion | null> => {
+      const files = listed.get(name)
       if (files == null) {
         this.idCache.delete(name)
         this.metaCache.delete(name)
-        results.set(name, null)
-        continue
+        return null
       }
 
       const file = files.length === 1 ? files[0] : this.pickAmongDuplicates(name, files)
-      this.remember(file)
-
-      let value: string | null
+      const meta = this.remember(file)
       try {
-        const res = await this.request(`${FILES_URL}/${idPath(file.id)}?alt=media`, { method: 'GET' })
-        value = await res.text()
+        return { value: await this.download(file.id), ...meta }
       }
       catch (e) {
         // Deleted between the listing and the download: re-resolve this one
         // name the slow way rather than failing the whole batch.
         if (!isNotFound(e)) throw e
-        value = await this.readItem(name, true)
+        return await this.getItemWithMeta(name)
       }
+    })
 
-      if (value == null) {
-        results.set(name, null)
-        continue
-      }
-      const meta = this.metaCache.get(name)
-      results.set(name, { value, modifiedAt: meta?.modifiedAt, version: meta?.version })
-    }
-
-    return names.map(n => results.get(n) ?? null)
+    const byName = new Map(wanted.map((name, i) => [name, items[i]]))
+    return names.map(n => byName.get(n) ?? null)
   }
 
   /**
@@ -644,10 +821,11 @@ export class GoogleDriveClient {
    * `limit` is absent for unlimited (Workspace pooled) accounts.
    */
   async getQuota(): Promise<{ usedBytes?: number; totalBytes?: number }> {
-    const res = await this.request(`${ABOUT_URL}?fields=storageQuota`, { method: 'GET' })
-    const json = (await res.json()) as {
-      storageQuota?: { usage?: string; limit?: string }
-    }
+    const json = await this.request(
+      `${ABOUT_URL}?fields=storageQuota`,
+      { method: 'GET' },
+      readJson<{ storageQuota?: { usage?: string; limit?: string } }>
+    )
     const usage = Number(json.storageQuota?.usage)
     const limit = Number(json.storageQuota?.limit)
     return {
@@ -656,31 +834,121 @@ export class GoogleDriveClient {
     }
   }
 
-  async setItem(name: string, value: string): Promise<void> {
-    const id = await this.findFileId(name)
+  /**
+   * Which Google account the current token belongs to: Drive's opaque
+   * `permissionId`, or null when it cannot be told right now.
+   *
+   * One small request per access token, since a token never changes accounts.
+   */
+  async getAccountId(): Promise<string | null> {
+    const token = await this.config.getAccessToken()
+    if (!token) return null
+    if (this.account?.token === token) return await this.account.id
 
-    if (id != null)
+    const entry = {
+      token,
+      id: this.request(
+        `${ABOUT_URL}?fields=user(permissionId)`,
+        { method: 'GET' },
+        readJson<{ user?: { permissionId?: string } }>
+      ).then(
+        json => json.user?.permissionId ?? null,
+        () => {
+          // Ask again next time rather than remembering a failure.
+          if (this.account === entry) this.account = null
+          return null
+        }
+      ),
+    }
+    this.account = entry
+    return await entry.id
+  }
+
+  /**
+   * Runs writes to one name one after another.
+   *
+   * Drive happily holds two files with the same name, so two first writes of a
+   * key at once each found no file and each created one.
+   */
+  private async inOrder<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    const before = this.writes.get(name)
+    let done!: () => void
+    const mine = new Promise<void>((resolve) => {
+      done = resolve
+    })
+    this.writes.set(name, mine)
+    try {
+      await before
+      return await fn()
+    }
+    finally {
+      done()
+      if (this.writes.get(name) === mine) this.writes.delete(name)
+    }
+  }
+
+  async setItem(name: string, value: string): Promise<void> {
+    await this.inOrder(name, () => this.write(name, value))
+  }
+
+  /**
+   * Writes many names, a few at a time, with the lookups collapsed as in
+   * {@link getItems}. Names that failed are listed in the error's `failures`.
+   */
+  async setItems(entries: [string, string][]): Promise<void> {
+    const absent = await this.resolveIds(entries.map(([name]) => name))
+    await this.forEachName(entries, ([name]) => name, ([name, value]) =>
+      this.inOrder(name, () => this.write(name, value, absent.has(name))))
+  }
+
+  private async forEachName<T>(
+    items: T[], nameOf: (item: T) => string, fn: (item: T) => Promise<void>
+  ): Promise<void> {
+    const failures: BatchFailure[] = []
+    await mapLimit(items, WRITE_CONCURRENCY, async (item) => {
+      // Throttled: whatever is still waiting would only make it worse.
+      const throttled = failures.find(f => f.error.code === ErrorCode.RATE_LIMITED)
+      if (throttled != null) {
+        failures.push({ key: nameOf(item), error: throttled.error })
+        return
+      }
       try {
-        const res = await this.request(`${UPLOAD_URL}/${idPath(id)}?uploadType=media&fields=${FILE_FIELDS}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: value,
-        })
+        await fn(item)
+      }
+      catch (e) {
+        failures.push({ key: nameOf(item), error: normalizeError(e, 'googleDrive') })
+      }
+    })
+    if (failures.length > 0) throw batchError(failures)
+  }
+
+  /** `absent`: a listing made just now found no such file. */
+  private async write(name: string, value: string, absent = false): Promise<void> {
+    await this.forgetSession(name)
+    let id = absent ? this.idCache.get(name) ?? null : await this.findFileId(name)
+
+    // Twice at most: once more if the memoised id was stale and the name has
+    // since been given to another file.
+    for (let attempt = 0; id != null && attempt < 2; attempt += 1)
+      try {
+        const json = await this.request(
+          `${UPLOAD_URL}/${idPath(id)}?uploadType=media&fields=${FILE_FIELDS}`,
+          { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: value },
+          readJsonIfAny<Partial<DriveFile>>
+        )
         // The update bumped `modifiedTime`/`version`. Leaving the pre-write
         // metadata cached made the next `getItemWithMeta` report this device's
         // own fresh write with the old timestamp - which is exactly what a
         // modified-time resolver then ranks below an older copy elsewhere.
-        const json = (await res.json().catch(() => null)) as Partial<DriveFile> | null
-        if (json?.id != null) this.remember({ ...json, id: json.id, name })
+        if (json?.id != null) this.rememberOwn({ ...json, id: json.id, name })
         else this.metaCache.delete(name)
         return
       }
       catch (e) {
-        // Same stale-memo case. Fall through and create the file again instead
-        // of failing every future write to this key.
+        // Same stale-memo case. Look again, and create the file if it is gone,
+        // instead of failing every future write to this key.
         if (!isNotFound(e)) throw e
-        this.idCache.delete(name)
-        this.metaCache.delete(name)
+        id = await this.findFileId(name, true)
       }
 
     // Multipart create: metadata part pins the file into appDataFolder, second
@@ -694,14 +962,31 @@ export class GoogleDriveClient {
         + `Content-Type: application/json\r\n\r\n${value}\r\n`
         + `--${boundary}--`
 
-    const res = await this.request(`${UPLOAD_URL}?uploadType=multipart&fields=${FILE_FIELDS}`, {
-      method: 'POST',
-      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-      body,
-    })
-    const json = (await res.json()) as Partial<DriveFile>
+    const json = await this.request(
+      `${UPLOAD_URL}?uploadType=multipart&fields=${FILE_FIELDS}`,
+      { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body },
+      readJsonIfAny<Partial<DriveFile>>
+    )
     // Remember what the create returned so the next read does not have to list.
-    if (json.id != null) this.remember({ ...json, id: json.id, name })
+    if (json?.id != null) this.rememberOwn({ ...json, id: json.id, name })
+  }
+
+  private rememberOwn(file: DriveFile): void {
+    this.remember(file)
+    if (file.version != null) this.ownVersions.set(file.name, versionOf(file.id, file.version))
+  }
+
+  /**
+   * Drops a stored upload of this name: what it would finish has been replaced
+   * or removed since. Failing to must not fail the write itself.
+   */
+  private async forgetSession(name: string): Promise<void> {
+    try {
+      await this.config.sessionStore?.remove(name)
+    }
+    catch (e) {
+      console.error('[RNCloudSync] sessionStore.remove failed.', e)
+    }
   }
 
   /**
@@ -730,9 +1015,18 @@ export class GoogleDriveClient {
     onProgress?: (bytesTransferred: number, bytesTotal: number) => void,
     signal?: AbortLike
   ): Promise<void> {
+    await this.inOrder(name, () => this.upload(name, source, onProgress, signal))
+  }
+
+  private async upload(
+    name: string,
+    file: DriveChunkSource,
+    onProgress?: (bytesTransferred: number, bytesTotal: number) => void,
+    signal?: AbortLike
+  ): Promise<void> {
     throwIfAborted(signal, 'googleDrive')
-    const total = source.size
-    const resumed = await this.resumeOrStartSession(name, total)
+    const total = file.size
+    const resumed = await this.resumeOrStartSession(name, file)
 
     // The resumed session was already complete server-side - most likely the
     // last chunk's own response was what got lost to the process dying, not
@@ -745,7 +1039,10 @@ export class GoogleDriveClient {
     }
 
     const sessionUrl = resumed.sessionUrl
+    const source = this.fingerprinted(name, file, resumed.session)
     let offset = resumed.offset
+    let furthest = offset
+    let stalled = 0
     let newId: string | undefined
 
     try {
@@ -759,6 +1056,14 @@ export class GoogleDriveClient {
         const step = await this.putChunkWithRetry(sessionUrl, source, offset, length, total, onProgress)
         offset = step.nextOffset
         if (step.id != null) newId = step.id
+        stalled = offset > furthest ? 0 : stalled + 1
+        furthest = Math.max(furthest, offset)
+        if (offset < total && stalled >= MAX_STALLED_CHUNKS)
+          throw new CloudSyncError(
+            ErrorCode.UNKNOWN,
+            `[RNCloudSync] Google Drive stopped accepting data at byte ${offset} of ${total}.`,
+            { provider: 'googleDrive', serverErrorCode: 'UPLOAD_STALLED' }
+          )
       } while (offset < total)
     }
     catch (e) {
@@ -781,27 +1086,48 @@ export class GoogleDriveClient {
   /**
    * Finds an existing session to resume, or starts a new one.
    *
-   * A persisted session is trusted only when its recorded size still matches
-   * `total` - resuming a byte-range PUT into a file that has since changed
-   * would corrupt it, so a mismatch is treated the same as no session at all.
+   * A persisted session is trusted only when the file still has the recorded
+   * size and still starts with the bytes already sent - resuming a byte-range
+   * PUT into a file that has since changed would corrupt it, so a mismatch is
+   * treated the same as no session at all.
+   * It also has to be this account's: a session URL works on its own, so another
+   * account's would put the file into that account's Drive. And one that turns
+   * out to be complete only counts while the file it made is still there.
+   *
    * A persisted session Drive no longer recognises (expired, or the upload id
    * was never valid) is also treated as absent: `queryUploadOffset` failing is
    * the signal, since there is no cheaper way to ask than trying to use it.
    */
   private async resumeOrStartSession(
-    name: string, total: number
-  ): Promise<{ sessionUrl: string; offset: number; completed: boolean; id?: string }> {
-    const persisted = await this.config.sessionStore?.get(name)
+    name: string, file: DriveChunkSource
+  ): Promise<{
+    sessionUrl: string
+    offset: number
+    completed: boolean
+    id?: string
+    session: GoogleDriveUploadSession
+  }> {
+    const total = file.size
+    const store = this.config.sessionStore
+    const persisted = await store?.get(name)
+    const accountId = store == null ? null : await this.getAccountId()
 
     if (
       persisted != null
+      && accountId != null
+      && persisted.accountId === accountId
       && persisted.size === total
       && typeof persisted.sessionUrl === 'string'
       && isTrustedDriveUrl(persisted.sessionUrl)
+      && await this.startsAsRecorded(file, persisted)
     )
       try {
         const { offset, id } = await this.queryUploadOffset(persisted.sessionUrl, total)
-        return { sessionUrl: persisted.sessionUrl, offset, completed: offset >= total, id }
+        // Drive holding more than was fingerprinted would mean bytes nobody checked.
+        if (offset <= persisted.hashedBytes && (offset < total || await this.holds(name, id, total)))
+          return {
+            sessionUrl: persisted.sessionUrl, offset, completed: offset >= total, id, session: persisted,
+          }
       }
       catch {
         // Falls through to starting a fresh session below.
@@ -819,8 +1145,61 @@ export class GoogleDriveClient {
       if (existingId == null || !isNotFound(e)) throw e
       sessionUrl = await this.startResumableSession(name, await this.findFileId(name, true))
     }
-    await this.config.sessionStore?.set(name, { sessionUrl, size: total })
-    return { sessionUrl, offset: 0, completed: false }
+    const session: GoogleDriveUploadSession = {
+      sessionUrl, size: total, hashedBytes: 0, hash: HASH_START, ...(accountId == null ? {} : { accountId }),
+    }
+    await store?.set(name, session)
+    return { sessionUrl, offset: 0, completed: false, session }
+  }
+
+  /** Whether the name still stands for the uploaded file, at its full size. */
+  private async holds(name: string, uploadedId: string | undefined, size: number): Promise<boolean> {
+    const id = await this.findFileId(name, true)
+    if (id == null || (uploadedId != null && id !== uploadedId)) return false
+    return (await this.fileRevision(id)).size === size
+  }
+
+  /** Whether the file still begins with the bytes the session was fed. */
+  private async startsAsRecorded(
+    file: DriveChunkSource, session: GoogleDriveUploadSession
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(session.hashedBytes) || session.hashedBytes > file.size) return false
+    let hash = HASH_START
+    let position = 0
+    while (position < session.hashedBytes) {
+      const bytes = await file.read(position, Math.min(this.chunkBytes, session.hashedBytes - position))
+      if (bytes.length === 0) return false
+      hash = continueHash(hash, bytes)
+      position += bytes.length
+    }
+    return hash === session.hash
+  }
+
+  /**
+   * `file`, recording a fingerprint of every byte read before it is sent - so
+   * whatever Drive holds after a crash is covered. Only needed when the session
+   * can outlive the process.
+   */
+  private fingerprinted(
+    name: string, file: DriveChunkSource, session: GoogleDriveUploadSession
+  ): DriveChunkSource {
+    const store = this.config.sessionStore
+    if (store == null) return file
+    let { hashedBytes, hash } = session
+    return {
+      size: file.size,
+      read: async (start, length) => {
+        const bytes = await file.read(start, length)
+        // A resend overlaps what is already covered.
+        const from = hashedBytes - start
+        if (from >= 0 && from < bytes.length) {
+          hash = continueHash(hash, bytes, from)
+          hashedBytes = start + bytes.length
+          await store.set(name, { ...session, hashedBytes, hash })
+        }
+        return bytes
+      },
+    }
   }
 
   private async startResumableSession(name: string, existingId: string | null): Promise<string> {
@@ -829,13 +1208,11 @@ export class GoogleDriveClient {
       : `${UPLOAD_URL}?uploadType=resumable&fields=id`
     const metadata = existingId != null ? {} : { name, parents: ['appDataFolder'] }
 
-    const res = await this.request(url, {
+    const location = await this.request(url, {
       method: existingId != null ? 'PATCH' : 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
       body: JSON.stringify(metadata),
-    })
-
-    const location = res.headers.get('Location')
+    }, res => Promise.resolve(res.headers.get('Location')))
     if (location == null)
       throw new CloudSyncError(
         ErrorCode.UNKNOWN,
@@ -899,29 +1276,27 @@ export class GoogleDriveClient {
       )
     const range = total === 0 ? 'bytes */0' : `bytes ${offset}-${offset + bytes.length - 1}/${total}`
 
-    const res = await this.request(sessionUrl, {
+    const done = await this.request(sessionUrl, {
       method: 'PUT',
       headers: { 'Content-Range': range },
       // TS's DOM lib types BodyInit's BufferSource as Uint8Array<ArrayBuffer>
       // specifically, which a plain Uint8Array read doesn't structurally
       // match even though every fetch implementation accepts it at runtime.
       body: bytes as BodyInit,
-    }, [308])
+    }, readUploadStatus, [308])
 
-    if (res.status === 308) {
+    if (!done.complete) {
       // Drive may persist fewer bytes than were sent, and says so in `Range`.
       // Resuming from `offset + bytes.length` regardless would skip whatever it
       // dropped and leave a hole in the uploaded file. Only fall back to the
       // sent length when the header is missing entirely.
-      const persisted = parsePersistedRange(res.headers.get('Range'))
-      const nextOffset = persisted ?? offset + bytes.length
+      const nextOffset = done.persisted ?? offset + bytes.length
       onProgress?.(nextOffset, total)
       return { nextOffset }
     }
 
     // 200/201: the file is complete.
-    const json = (await res.json().catch(() => null)) as { id?: string } | null
-    return { nextOffset: total, id: json?.id }
+    return { nextOffset: total, id: done.id }
   }
 
   /**
@@ -936,17 +1311,12 @@ export class GoogleDriveClient {
    * signal to stop trusting it, since there is no cheaper way to ask.
    */
   private async queryUploadOffset(sessionUrl: string, total: number): Promise<{ offset: number; id?: string }> {
-    const res = await this.request(sessionUrl, {
+    const status = await this.request(sessionUrl, {
       method: 'PUT',
       headers: { 'Content-Range': `bytes */${total}` },
-    }, [308])
+    }, readUploadStatus, [308])
 
-    if (res.status !== 308) {
-      const json = (await res.json().catch(() => null)) as { id?: string } | null
-      return { offset: total, id: json?.id ?? undefined }
-    }
-
-    return { offset: parsePersistedRange(res.headers.get('Range')) ?? 0 }
+    return status.complete ? { offset: total, id: status.id } : { offset: status.persisted ?? 0 }
   }
 
   /**
@@ -965,9 +1335,9 @@ export class GoogleDriveClient {
     let id = await this.findFileId(name)
     if (id == null) return false
 
-    let total: number
+    let revision: { size: number; md5?: string }
     try {
-      total = await this.fileSize(id)
+      revision = await this.fileRevision(id)
     }
     catch (e) {
       // Same stale-memo case `getItem` recovers from: another device deleted
@@ -976,25 +1346,58 @@ export class GoogleDriveClient {
       if (!isNotFound(e)) throw e
       id = await this.findFileId(name, true)
       if (id == null) return false
-      total = await this.fileSize(id)
+      revision = await this.fileRevision(id)
     }
 
+    // The chunks are separate requests, so a file another device replaces half
+    // way through would arrive as the start of one version and the end of
+    // another. Checked afterwards, and downloaded again if it happened.
+    for (let attempt = 0; attempt < MAX_DOWNLOAD_ATTEMPTS; attempt += 1) {
+      const pass = await this.downloadChunks(id, revision.size, sink, onProgress, signal)
+      // One request returns one version, whole when its size was as expected.
+      if (pass === 'whole') return true
+      const after = await this.fileRevision(id)
+      if (pass === 'parts' && after.size === revision.size && after.md5 === revision.md5) return true
+      revision = after
+    }
+
+    throw new CloudSyncError(
+      ErrorCode.CONFLICT,
+      `[RNCloudSync] '${name}' kept changing on Google Drive while it was being downloaded.`,
+      { provider: 'googleDrive', serverErrorCode: 'CHANGED_DURING_DOWNLOAD' }
+    )
+  }
+
+  /**
+   * One pass over the file. `whole` when it surely got one complete version,
+   * `parts` when that has to be checked, `changed` when it is known to be
+   * another version by now.
+   */
+  private async downloadChunks(
+    id: string,
+    total: number,
+    sink: DriveChunkSink,
+    onProgress?: (bytesTransferred: number, bytesTotal: number) => void,
+    signal?: AbortLike
+  ): Promise<'whole' | 'parts' | 'changed'> {
     if (total === 0) {
       await sink.write(new Uint8Array(0), true)
       onProgress?.(0, 0)
-      return true
+      return 'parts'
     }
 
     let offset = 0
-    let isFirstChunk = true
+    let chunks = 0
+    let sizeConfirmed = false
     while (offset < total) {
       throwIfAborted(signal, 'googleDrive')
       const end = Math.min(offset + this.chunkBytes, total) - 1
-      const res = await this.request(`${FILES_URL}/${idPath(id)}?alt=media`, {
-        method: 'GET',
-        headers: { Range: `bytes=${offset}-${end}` },
-      })
-      const bytes = new Uint8Array(await res.arrayBuffer())
+      const part = await this.downloadRange(id, offset, end)
+      // The file got shorter than where this range starts.
+      if (part == null) return 'changed'
+      const { bytes, size } = part
+      if (size != null && size !== total) return 'changed'
+      sizeConfirmed = size != null
       // Same guard as the upload side: an empty body would never advance.
       if (bytes.length === 0)
         throw new CloudSyncError(
@@ -1002,19 +1405,56 @@ export class GoogleDriveClient {
           `[RNCloudSync] Google Drive returned no bytes at offset ${offset} of ${total}.`,
           { provider: 'googleDrive' }
         )
-      await sink.write(bytes, isFirstChunk)
-      isFirstChunk = false
+      // More than was asked for: something in between ignored the range and sent
+      // the file from its start. Only usable if this is the start.
+      if (bytes.length > end - offset + 1 && !(offset === 0 && bytes.length === total))
+        throw new CloudSyncError(
+          ErrorCode.UNKNOWN,
+          `[RNCloudSync] Google Drive ignored the requested range at offset ${offset} of ${total}.`,
+          { provider: 'googleDrive' }
+        )
+      await sink.write(bytes, chunks === 0)
+      chunks += 1
       offset += bytes.length
       onProgress?.(offset, total)
     }
 
-    return true
+    return chunks === 1 && sizeConfirmed ? 'whole' : 'parts'
   }
 
-  private async fileSize(id: string): Promise<number> {
-    const res = await this.request(`${FILES_URL}/${idPath(id)}?fields=size`, { method: 'GET' })
-    const json = (await res.json()) as { size?: string }
-    if (json.size == null) return 0
+  /**
+   * One range, tried again once: a dropped connection should not cost a whole
+   * restore. Null when the file ends before the range starts.
+   */
+  private async downloadRange(
+    id: string, start: number, end: number
+  ): Promise<{ bytes: Uint8Array; size: number | null } | null> {
+    const get = (): Promise<{ bytes: Uint8Array; size: number | null }> => this.request(
+      `${FILES_URL}/${idPath(id)}?alt=media`,
+      { method: 'GET', headers: { Range: `bytes=${start}-${end}` } },
+      async res => ({
+        bytes: new Uint8Array(await res.arrayBuffer()),
+        // `bytes 0-99/1234`: the size of the version these bytes came from.
+        size: fullSize(res.headers?.get('Content-Range')),
+      })
+    )
+    try {
+      return await get()
+    }
+    catch (e) {
+      if (isCloudSyncError(e) && e.serverErrorCode === 'HTTP_416') return null
+      if (!isRetryableTransfer(e)) throw e
+      return await get()
+    }
+  }
+
+  private async fileRevision(id: string): Promise<{ size: number; md5?: string }> {
+    const json = await this.request(
+      `${FILES_URL}/${idPath(id)}?fields=size,md5Checksum`,
+      { method: 'GET' },
+      readJson<{ size?: string; md5Checksum?: string }>
+    )
+    if (json.size == null) return { size: 0, md5: json.md5Checksum }
     const size = Number(json.size)
     // A size that is not a non-negative integer would make the chunk loop
     // either never run - reporting a download that wrote nothing as complete -
@@ -1025,51 +1465,62 @@ export class GoogleDriveClient {
         '[RNCloudSync] Google Drive reported an invalid file size.',
         { provider: 'googleDrive' }
       )
-    return size
+    return { size, md5: json.md5Checksum }
   }
 
+  /**
+   * Deletes every file with that name, not only the one reads settle on: with a
+   * duplicate left behind, the next read found an older value where there
+   * should have been none.
+   */
   async removeItem(name: string): Promise<void> {
-    const id = await this.findFileId(name)
-    // Already absent is the desired end state, not a failure.
-    if (id == null) return
+    await this.inOrder(name, async () => {
+      await this.forgetSession(name)
+      await this.deleteFiles(name, (await this.listByName([name])).get(name) ?? [])
+    })
+  }
 
-    try {
-      await this.request(`${FILES_URL}/${idPath(id)}`, { method: 'DELETE' })
-    }
-    catch (e) {
-      // Deleted from under us: the end state the caller asked for already holds.
-      if (!isNotFound(e)) throw e
-    }
-    finally {
-      this.idCache.delete(name)
-      this.metaCache.delete(name)
-    }
+  /** {@link removeItem} for many names, with one listing per {@link NAMES_PER_QUERY}. */
+  async removeItems(names: string[]): Promise<void> {
+    const wanted = [...new Set(names)]
+    const listed = await this.listByName(wanted)
+    await this.forEachName(wanted, name => name, name =>
+      this.inOrder(name, async () => {
+        await this.forgetSession(name)
+        await this.deleteFiles(name, listed.get(name) ?? [])
+      }))
+  }
+
+  private async deleteFiles(name: string, files: DriveFile[]): Promise<void> {
+    const ids = new Set(files.map(f => f.id))
+    // A file created moments ago may not be listed yet.
+    const known = this.idCache.get(name)
+    if (known != null) ids.add(known)
+    this.idCache.delete(name)
+    this.metaCache.delete(name)
+    this.ownVersions.delete(name)
+
+    // Already absent is the desired end state, not a failure.
+    for (const id of ids)
+      try {
+        // Before the request: a poll can see the deletion before its response arrives.
+        this.ownDeletes.add(id)
+        if (this.ownDeletes.size > MAX_OWN_DELETES)
+          this.ownDeletes.delete(this.ownDeletes.values().next().value!)
+        await this.request(`${FILES_URL}/${idPath(id)}`, { method: 'DELETE' }, readNothing)
+      }
+      catch (e) {
+        // Deleted from under us: the end state the caller asked for already holds.
+        if (!isNotFound(e)) {
+          this.ownDeletes.delete(id)
+          throw e
+        }
+      }
   }
 
   async getAllKeys(): Promise<string[]> {
     const byName = new Map<string, DriveFile[]>()
-    let pageToken: string | undefined
-
-    // Paginate rather than assuming one page holds everything.
-    do {
-      const params = new URLSearchParams({
-        spaces: 'appDataFolder',
-        q: 'trashed=false',
-        fields: `nextPageToken,files(${FILE_FIELDS})`,
-        pageSize: '100',
-      })
-      if (pageToken != null) params.set('pageToken', pageToken)
-
-      const res = await this.request(`${FILES_URL}?${params.toString()}`, { method: 'GET' })
-      const json = (await res.json()) as { files?: DriveFile[]; nextPageToken?: string }
-
-      for (const f of json.files ?? []) {
-        const group = byName.get(f.name)
-        if (group == null) byName.set(f.name, [f])
-        else group.push(f)
-      }
-      pageToken = json.nextPageToken
-    } while (pageToken != null)
+    for (const file of await this.listFiles('trashed=false')) addTo(byName, file)
 
     // Drive names are not unique. Memoising whichever duplicate happened to be
     // listed last bypassed `pickAmongDuplicates` entirely - the next `getItem`
@@ -1098,14 +1549,14 @@ export class GoogleDriveClient {
    * has to take a starting cursor before it can ask what changed since.
    */
   async getStartPageToken(): Promise<string> {
-    const res = await this.request(
+    const json = await this.request(
       // No `spaces` here: `changes.getStartPageToken` takes only the shared
       // drive parameters. The cursor covers every space; `changes.list` is
       // where `spaces=appDataFolder` scopes the feed.
       `${CHANGES_URL}/startPageToken`,
-      { method: 'GET' }
+      { method: 'GET' },
+      readJson<{ startPageToken?: string }>
     )
-    const json = (await res.json()) as { startPageToken?: string }
     if (json.startPageToken == null)
       throw new CloudSyncError(
         ErrorCode.UNKNOWN,
@@ -1131,50 +1582,26 @@ export class GoogleDriveClient {
    * "another device changed it".
    */
   async pollChanges(pageToken: string): Promise<{ names: string[]; nextToken: string }> {
-    const names = new Set<string>()
+    const changes: DriveChange[] = []
     let token = pageToken
     let nextToken: string
 
+    // Every page first, then act on them. A failure half way means the same
+    // cursor is asked again, and by then the caches have to be as they were.
     for (;;) {
       const params = new URLSearchParams({
         pageToken: token,
         spaces: 'appDataFolder',
         includeRemoved: 'true',
-        fields: 'newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,trashed))',
+        fields: 'newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,trashed,version))',
+        pageSize: '1000',
       })
-      const res = await this.request(`${CHANGES_URL}?${params.toString()}`, { method: 'GET' })
-      const json = (await res.json()) as {
+      const json = await this.request(`${CHANGES_URL}?${params.toString()}`, { method: 'GET' }, readJson<{
         newStartPageToken?: string
         nextPageToken?: string
-        changes?: {
-          fileId?: string
-          removed?: boolean
-          file?: { id?: string; name?: string; trashed?: boolean }
-        }[]
-      }
-
-      for (const change of json.changes ?? []) {
-        const name = change.file?.name
-        if (name != null) {
-          names.add(name)
-          // A file that went away must not keep answering reads from the id
-          // cache, and one that changed must be re-read rather than served
-          // from a stale memo.
-          // Dropped on every change, not only a removal. A changed file keeps
-          // its id but not its cached modification time, and a change to a
-          // *different* file under a cached name - another device created a
-          // same-named copy - has to go back through the listing or the
-          // duplicate resolution never runs and this device keeps reading its
-          // old copy forever. One listing on the next read is the cost.
-          this.idCache.delete(name)
-          this.metaCache.delete(name)
-          continue
-        }
-
-        // Drive omits `file` for a change the caller can no longer see. All we
-        // have is the id, so drop whichever cached name points at it.
-        if (change.fileId != null) this.forgetById(change.fileId)
-      }
+        changes?: DriveChange[]
+      }>)
+      for (const change of json.changes ?? []) changes.push(change)
 
       // `nextPageToken` means more pages of the same batch; `newStartPageToken`
       // means this was the last page and is the cursor for next time.
@@ -1186,17 +1613,53 @@ export class GoogleDriveClient {
       break
     }
 
+    const names = new Set<string>()
+    for (const change of changes) {
+      const name = await this.applyChange(change)
+      if (name != null) names.add(name)
+    }
     return { names: [...names], nextToken }
   }
 
-  /** Drops whatever name currently memoises this file id. */
-  private forgetById(fileId: string): void {
-    for (const [name, id] of this.idCache)
-      if (id === fileId) {
-        this.idCache.delete(name)
-        this.metaCache.delete(name)
-        return
-      }
+  /** Drops what a change made stale. Returns the name to report, or null for this client's own doing. */
+  private async applyChange(change: DriveChange): Promise<string | null> {
+    const fileId = change.fileId ?? change.file?.id
+    // This client's own delete coming back.
+    if (fileId != null && this.ownDeletes.has(fileId)) return null
+
+    // Drive omits `file` for a change the caller can no longer see, such as a
+    // permanent deletion elsewhere. All there is then is the id.
+    const name = change.file?.name ?? (fileId == null ? undefined : this.nameById.get(fileId))
+    if (name == null) return null
+
+    if (change.file?.name != null) {
+      // This client's own write coming back. Reporting it made every save
+      // trigger a reload of what had just been saved. A write still in
+      // flight is waited for: Drive lists it before answering it.
+      await this.writes.get(name)
+      const { version, trashed } = change.file
+      if (
+        fileId != null && version != null && trashed !== true
+        && this.ownVersions.get(name) === versionOf(fileId, version)
+      )
+        return null
+    }
+    else if (fileId != null) {
+      this.nameById.delete(fileId)
+      // One of several files with the name went away, not the one in use.
+      const cached = this.idCache.get(name)
+      if (cached != null && cached !== fileId) return name
+    }
+
+    // Dropped on every change, not only a removal. A changed file keeps its id
+    // but not its cached modification time, and a change to a *different* file
+    // under a cached name - another device created a same-named copy - has to go
+    // back through the listing or the duplicate resolution never runs and this
+    // device keeps reading its old copy forever. One listing on the next read is
+    // the cost.
+    this.idCache.delete(name)
+    this.metaCache.delete(name)
+    return name
   }
 
   /**
@@ -1205,7 +1668,7 @@ export class GoogleDriveClient {
    */
   async hasToken(): Promise<boolean> {
     try {
-      return (await this.config.getAccessToken()) != null
+      return !!(await this.config.getAccessToken())
     }
     catch {
       return false
@@ -1216,5 +1679,9 @@ export class GoogleDriveClient {
   clearCache(): void {
     this.idCache.clear()
     this.metaCache.clear()
+    this.nameById.clear()
+    this.ownVersions.clear()
+    this.ownDeletes.clear()
+    this.account = null
   }
 }

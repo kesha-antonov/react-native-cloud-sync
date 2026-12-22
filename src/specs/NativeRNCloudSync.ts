@@ -35,6 +35,30 @@ export type DocumentEntryNativeEvent = {
   isDownloading: boolean
 }
 
+/** One key of a batch write or delete that did not go through. */
+export type BatchFailureNative = {
+  key: string
+  /** One of ErrorCode. */
+  code: string
+  message: string
+  retryAfterMs?: number
+  limitBytes?: number
+  actualBytes?: number
+  serverValue?: string
+}
+
+/** One record of a batch read. `code` is set when it could not be read. */
+export type RecordNative = {
+  key: string
+  /** Absent when the record, or its value, does not exist. */
+  value?: string
+  /** Server modification time, in ms since the epoch. */
+  modifiedAt?: number
+  code?: string
+  message?: string
+  retryAfterMs?: number
+}
+
 export type AssetProgressNativeEvent = {
   recordName: string
   fieldName: string
@@ -70,6 +94,11 @@ export interface Spec extends TurboModule {
   kvGetItem: (key: string) => Promise<string | null>
   kvSetItem: (key: string, value: string) => Promise<void>
   kvRemoveItem: (key: string) => Promise<void>
+  /** Those of `keys` that exist, by key. */
+  kvGetItems: (keys: string[]) => Promise<UnsafeObject>
+  /** Writes `values[i]` under `keys[i]`. Resolves the keys that failed. */
+  kvSetItems: (keys: string[], values: string[]) => Promise<BatchFailureNative[]>
+  kvRemoveItems: (keys: string[]) => Promise<void>
   kvGetAllKeys: () => Promise<string[]>
   /**
    * Every key and value at once - one bridge hop where `kvGetAllKeys` plus N
@@ -103,6 +132,9 @@ export interface Spec extends TurboModule {
 
   // ------------------------------------------------------------- CloudKit
 
+  /** An opaque id of the signed-in iCloud user, scoped to this app's container. */
+  ckGetUserId: () => Promise<string>
+
   /**
    * `encrypted` reads the value out of `CKRecord.encryptedValues` rather than
    * the plain field. A field is one or the other, never both - CloudKit records
@@ -129,6 +161,26 @@ export interface Spec extends TurboModule {
     encrypted: boolean
   ) => Promise<void>
   ckDeleteRecord: (recordName: string, zoneName: string | null) => Promise<boolean>
+  /**
+   * The same three for many records, in as few CloudKit operations as fit.
+   *
+   * A record that fails does not fail the others: a read reports it in place,
+   * and a write or delete resolves the list of those that did not go through.
+   */
+  ckGetRecords: (
+    recordType: string,
+    recordNames: string[],
+    zoneName: string | null,
+    encrypted: boolean
+  ) => Promise<RecordNative[]>
+  ckSaveRecords: (
+    recordType: string,
+    recordNames: string[],
+    values: string[],
+    zoneName: string | null,
+    encrypted: boolean
+  ) => Promise<BatchFailureNative[]>
+  ckDeleteRecords: (recordNames: string[], zoneName: string | null) => Promise<BatchFailureNative[]>
   ckQueryRecordNames: (recordType: string, zoneName: string | null) => Promise<string[]>
 
   ckCreateZone: (zoneName: string) => Promise<void>

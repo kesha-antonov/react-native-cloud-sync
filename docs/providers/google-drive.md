@@ -86,7 +86,7 @@ configureGoogleDriveFiles({
     const handle = new File(uri).open()
     try {
       handle.offset = position
-      return bytesToBase64(handle.readBytes(length))
+      return bytesToBase64(await handle.readBytes(length))
     }
     finally {
       handle.close()
@@ -98,7 +98,7 @@ configureGoogleDriveFiles({
     file.create({ intermediates: true, overwrite: true })
     const handle = file.open()
     try {
-      handle.writeBytes(base64ToBytes(base64))
+      await handle.writeBytes(base64ToBytes(base64))
     }
     finally {
       handle.close()
@@ -109,7 +109,7 @@ configureGoogleDriveFiles({
     const handle = new File(uri).open()
     try {
       handle.offset = handle.size ?? 0
-      handle.writeBytes(base64ToBytes(base64))
+      await handle.writeBytes(base64ToBytes(base64))
     }
     finally {
       handle.close()
@@ -122,6 +122,7 @@ Notes on this adapter:
 
 - It uses the `expo-file-system` `File`/`FileHandle` API (SDK 54), which also works in a bare RN project. `FileHandle` reads and writes at any offset, so a chunk costs only its own bytes.
 - Close the handle in `finally`; an open handle blocks the file from being moved or deleted.
+- Keep the `await`s: newer `expo-file-system` versions read and write asynchronously, and without them the handle closes first.
 - `readBytes`/`writeBytes` use `Uint8Array` and the adapter contract is base64. [`bytesToBase64`/`base64ToBytes`](../API.md#base64) convert between them without dependencies and are Hermes-safe (`Buffer` and `atob`/`btoa` are not).
 - `react-native-fs` also fits, but has had no commits in two years and 600+ open issues.
 
@@ -169,9 +170,9 @@ configureGoogleDrive({
 How it behaves:
 
 - Without it, a killed process restarts `save` from byte 0. With it, `save` persists the session first, and the next `save` for the same `name` (even in a new process) asks Drive for the real offset and resumes.
-- A session is reused only if the source file size still matches. A changed size, or a session Drive no longer recognizes (they last about a week), starts fresh.
+- A session is reused only if the source file is still the same: its size matches, and so does a checksum of the part already sent. It also has to belong to the Google account signed in now. A changed file, another account, or a session Drive no longer recognizes (they last about a week), starts fresh.
 - A session is a small JSON record; any key-value storage you already have will do.
-- Cancelling via `signal` drops the session, since a deliberate stop is not a crash.
+- Cancelling via `signal` drops the session, since a deliberate stop is not a crash. So does writing or removing the same name.
 - A stored `sessionUrl` must be on `https://www.googleapis.com/` or `https://<host>.googleapis.com/upload/`. Anything else (for example a tampered entry) is ignored and a fresh session starts, so the access token is never sent elsewhere.
 
 If your concern is losing transfers to backgrounding or an OS kill, consider [`@kesha-antonov/react-native-background-downloader`][rnbd]. Its `createUploadTask`/`createDownloadTask` hand the transfer to `NSURLSession` or a foreground service, and `getExistingUploadTasks`/`getExistingDownloadTasks` re-attach to it. It does whole-file HTTP, not byte ranges, so it cannot implement `GoogleDriveFileAdapter`; you would call Drive's non-resumable `uploadType=media`/`alt=media` endpoints directly.
@@ -199,8 +200,10 @@ The files survive; they belong to the Google account. The session does not: afte
 The [Drive `files` API][drivefiles] has no get-by-name endpoint, so a read resolves the name to a file id first. This package does that with one scoped `q=` query and caches the id, so a read is usually one request. (Listing every file and filtering client-side is what makes some implementations take minutes on large accounts.) If you switch accounts, reconfigure to drop the cache.
 
 - `getItemWithMeta` (used by [`resolveByModifiedAt`](../store.md#resolve)) always re-lists the name, since a cached `modifiedTime` goes stale as soon as another device writes. That is one request more than `getItem`.
-- There is no `multiGet`: Drive has no batch endpoint for file content, and a fake batch would hide N round trips.
-- `multiGetWithMeta` exists because it does save requests: one listing per 50 keys instead of one per key, plus one download per key.
+- Drive has no batch endpoint for file content, so a batch still costs one request per key. They run a few at a time (6 reads, 3 writes), and the lookups before them are shared: one listing per 50 keys instead of one per key.
+- Writes to one key run one after another. Drive allows several files with the same name, so two first writes at once would each create one.
+- `removeItem` lists the name afresh and deletes every file under it, so an older duplicate cannot come back.
+- `googleDriveFiles.fetch` checks that the file did not change while it was downloading in chunks, and starts over if it did. After three tries it rejects with `ERR_CONFLICT` and `serverErrorCode: 'CHANGED_DURING_DOWNLOAD'`.
 
 ## Errors specific to Drive
 
@@ -208,7 +211,7 @@ The [Drive `files` API][drivefiles] has no get-by-name endpoint, so a read resol
 |---|---|
 | `ERR_NOT_SIGNED_IN` | `getAccessToken` returned null |
 | `ERR_AUTH_EXPIRED` | HTTP 401, or a 403 whose body doesn't match one of the reasons below; `onAuthExpired` fires |
-| `ERR_RATE_LIMITED` | HTTP 429, or a 403 with `reason: userRateLimitExceeded`/`rateLimitExceeded`; `retryAfterMs` set from `Retry-After` when present, at most 1 hour (the 403 variants never carry it) |
+| `ERR_RATE_LIMITED` | HTTP 429, or a 403 with `reason: userRateLimitExceeded`/`rateLimitExceeded`; `retryAfterMs` set from `Retry-After` when present, at most 1 hour |
 | `ERR_RATE_LIMITED` | HTTP 500/502/503/504, which Google documents as transient; `serverErrorCode` is `HTTP_503` and so on, and `retryAfterMs` comes from `Retry-After` when sent |
 | `ERR_QUOTA_EXCEEDED` | A 403 with `reason: storageQuotaExceeded`: the user's Drive is full (Drive does not use 507) |
 | `ERR_UNKNOWN` | `serverErrorCode: 'UNTRUSTED_URL'`: a request or resumable session URI outside `https://www.googleapis.com` (or `https://<host>.googleapis.com/upload/`); refused before the token is attached |

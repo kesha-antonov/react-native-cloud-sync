@@ -1,5 +1,93 @@
 # Changelog
 
+## Unreleased
+
+Rebuild the native app after updating: the JavaScript calls new native methods.
+
+### Breaking changes
+
+- `multiSet` and `multiRemove` no longer stop at the first failed key. The other keys go through, and the error lists the failed ones in `failures`
+- `clear()` rejects when a provider could not list its keys
+- Queued writes that never reached the server (offline) no longer use up `outboxMaxAttempts`
+- `autoFlush` also flushes once, 2 seconds after the store is created
+- CloudKit over REST: `getAccountStatus()` is `noAccount` when there is no web auth token. `INTERNAL_ERROR`, `ZONE_BUSY` and HTTP 5xx are `ERR_RATE_LIMITED`, so they are retried
+- `icloudKV` rejects empty keys and keys above 64 bytes with `ERR_INVALID_KEY` instead of passing them to iOS
+- `GoogleDriveUploadSession` has new fields `hashedBytes`, `hash` and `accountId`; store it whole. An upload session saved by an older version starts over
+
+### New
+
+- `onAuthTokenChanged` in `configureCloudKit`. CloudKit replaces the web auth token with every response, so save the new one or the user has to sign in again after a restart
+- `failures` on `CloudSyncError`: the keys of a batch that failed, each with its own error
+- `getAccountId` in the provider contract. Queued writes remember their account and are dropped when another one signed in, even if that happened while the app was closed
+- Native CloudKit reports `modifiedAt`, so `resolveByModifiedAt` works on iOS
+
+### Security
+
+- A write that was waiting or running during an account switch no longer reaches the new account
+- A CloudKit web auth token is not saved after a sign-out or another sign-in
+- A write queued offline remembers the last account seen, so it no longer goes to whoever signs in next
+- An interrupted Google Drive upload is not resumed into another account's Drive
+- CloudKit tokens are removed from the `cause` of network errors
+- `clear()` also covers writes that are still queued or running, so they no longer arrive after it
+- Development dependencies with known vulnerabilities are updated, and CI actions are pinned to commits
+
+### Data loss
+
+- `cloudKitZones.create` and `remove`, and CloudKit asset and backup uploads, no longer resolve when CloudKit refused that one zone or record
+- iCloud Drive `save` no longer deletes the old document before the new one is copied. A failed copy, for example on a full disk, used to delete it on every device
+- Downloads no longer delete the existing file at `destinationUri` before the copy succeeds
+- Google Drive: two first writes of a key at once made two files, and `removeItem` left duplicates behind that came back later
+- Google Drive: an upload resumed after the source file changed mixed both versions, and so did a download of a file replaced meanwhile
+- Read repair no longer overwrites a newer write that is running or was just delivered from the outbox
+- A flush no longer drops a value that changed while the older one was being sent, and no longer deletes a newer small value after delivering a large one
+- Read repair no longer brings back a key whose removal is still queued for one provider
+- An older queued value no longer replaces a newer one when that provider refused the newer write, or when a flush runs during it
+- A key removed while one of its providers is signed out no longer comes back when that provider signs in again, and neither does the old copy of a value that outgrew it
+- Reads and listings no longer return a key whose removal is still queued
+- With three providers, a value that outgrows the middle one no longer reads back as its old version
+- A large value that is only queued no longer causes the stored copy to be deleted
+- Google Drive: `save` could report success although the file had been removed since the first attempt
+- Google Drive: a file replaced just before its download could arrive cut short
+- Native `getAllKeys()` no longer leaves out records it could not read, so `migrate()` does not skip them silently
+
+### Performance
+
+- Native CloudKit and `icloudKV` batches are one native call instead of one per key
+- Google Drive batches share one listing per 50 keys and run several requests at a time
+- `flushOutbox` and `migrate` send batches, and reads with `resolve` ask all providers at once
+- Reading a CloudKit value no longer downloads an asset stored on the same record
+- CloudKit over REST writes in one request instead of two
+- Google Drive polling skips this device's own changes and stops in the background
+- `usePendingWrites` re-renders only when the queue changes
+- A failed flush writes the queue to storage once per batch, not once per entry
+
+### Fixes
+
+- Native CloudKit calls time out after 2 minutes instead of 7 days
+- iCloud Drive `fetch` could wait for its whole timeout after the file had already arrived
+- `getAllKeys()` is empty, not an error, before the first CloudKit record is saved
+- CloudKit reports `identityChanged` in apps that use neither iCloud Drive nor the key-value store, also when the first user lookup after the switch fails
+- `file://` URIs with unescaped spaces work
+- The Google Drive file adapter in the docs awaits its reads and writes. If you copied the earlier one and use a recent `expo-file-system`, add the `await`s
+- Request timeouts cover the response body, not only the headers
+- `useCloudItems` no longer crashes the screen on a value that does not parse
+- `useCloudItem` shows the value again when its removal was refused, and the hooks no longer keep an old value after switching key or store and back during a write
+- `useCloudItems` stays `loading` until the first values are there, also when the key list changes meanwhile
+- `useCloudCollection` stays `loading` until its first values are there, reports a failed listing in `error`, and never shows keys of the previous prefix
+- A signed-out answer is not remembered, so the first call after signing in works
+- `googleDrive.onRemoteChange` works when added before `configureGoogleDrive`, and reports files deleted for good elsewhere
+- One listener that throws no longer stops the others
+- CloudKit over REST: a failed record in a batch read is an error, not `null`
+- CloudKit over REST: an answer to an old session no longer signs out the new one or marks it unavailable
+- Google Drive: a file that got shorter during its download is downloaded again instead of failing
+- Two downloads of the same CloudKit asset at once both finish. `cancel` stops all transfers of that record and field
+- `getAllItems()` and `clear()` work with keys saved before a stricter provider was added
+- `multiGet` no longer fails because of one value that cannot be decoded, if another provider has a good copy
+- `useCloudItem`, `useCloudItems` and `useCloudCollection` start over when they get another store
+- A remote change during a write no longer leaves the old value on screen, and no longer sets `loading`
+- `refresh`, `setValue` and `remove` of `useCloudCollection` keep their identity between renders
+- `useCloudCollection` drops a removed key at once, and brings it back if the removal is refused
+
 ## 0.6.0 - 2026-11-20
 
 No changes to the library code. This release updates the README shown on npm.

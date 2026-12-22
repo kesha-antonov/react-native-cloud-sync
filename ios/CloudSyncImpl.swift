@@ -228,12 +228,121 @@ import Foundation
         // Posted by the system regardless of entitlements; asking CloudKit
         // about it in an app without a declared container would trap.
         guard container != nil else { return }
+        userLock.lock()
+        let previous = lastUserID
+        userID = nil
+        userGeneration += 1
+        userLock.unlock()
+
         accountStatusString { status in
-            self.emit?("accountChange", [
-                "status": status,
-                "identityChanged": false,
-                "provider": "cloudKit",
-            ])
+            let report: (Bool) -> Void = { identityChanged in
+                self.emit?("accountChange", [
+                    "status": status,
+                    "identityChanged": identityChanged,
+                    "provider": "cloudKit",
+                ])
+            }
+            // `NSUbiquityIdentityDidChange` covers this only where iCloud Drive
+            // or the key-value store is in use. A CloudKit-only app has to
+            // compare the users itself to notice that another one signed in.
+            guard status == "available", let previous = previous else {
+                report(false)
+                return
+            }
+            self.currentUserID { result in
+                // Another user has been reported by the lookup itself.
+                if case let .success(id) = result, id != previous { return }
+                report(false)
+            }
+        }
+    }
+
+    // MARK: - User identity
+
+    private let userLock = NSLock()
+    /// The signed-in user, until the next account change.
+    private var userID: String?
+    /// The last user seen, kept across a sign-out to recognise a different one.
+    private var lastUserID: String?
+    /// Bumped by every account change, so a lookup started before it is not cached.
+    private var userGeneration = 0
+
+    private func currentUserID(_ completion: @escaping (Result<String, Error>) -> Void) {
+        guard let container = container else {
+            completion(.failure(Self.containerNotDeclaredError()))
+            return
+        }
+        userLock.lock()
+        let cached = userID
+        let generation = userGeneration
+        userLock.unlock()
+        if let cached = cached {
+            completion(.success(cached))
+            return
+        }
+
+        // The call has no timeout of its own, and offline it can wait for days.
+        let completion = Self.once(completion)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.userLookupTimeout) {
+            completion(.failure(CKError(.networkUnavailable)))
+        }
+        container.fetchUserRecordID { id, error in
+            guard let name = id?.recordName else {
+                completion(.failure(error ?? CloudSyncError.coded(
+                    code: CloudSyncErrorCode.accountUndetermined,
+                    message: "CloudKit did not report the current user.",
+                    info: [:]
+                )))
+                return
+            }
+            var switched = false
+            self.userLock.lock()
+            if self.userGeneration == generation {
+                switched = self.lastUserID != nil && self.lastUserID != name
+                self.userID = name
+                self.lastUserID = name
+            }
+            self.userLock.unlock()
+            // Reported from here, whoever asked: the lookup right after the
+            // system's notification can fail, and a later one finds out then.
+            if switched {
+                self.emit?("accountChange", [
+                    "status": "available",
+                    "identityChanged": true,
+                    "provider": "cloudKit",
+                ])
+            }
+            completion(.success(name))
+        }
+    }
+
+    private static let userLookupTimeout: TimeInterval = 30
+
+    /// `completion`, ignoring every call after the first.
+    private static func once<T>(_ completion: @escaping (T) -> Void) -> (T) -> Void {
+        let lock = NSLock()
+        var called = false
+        return { value in
+            lock.lock()
+            let first = !called
+            called = true
+            lock.unlock()
+            if first { completion(value) }
+        }
+    }
+
+    /// An opaque id of the signed-in user, scoped to this app's container.
+    @objc public func ckGetUserId(
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        currentUserID { result in
+            switch result {
+            case let .success(id): resolve(id)
+            case let .failure(error):
+                let mapped = CloudSyncError.from(error)
+                reject(mapped.code, mapped.message, mapped.asNSError)
+            }
         }
     }
 
@@ -325,25 +434,102 @@ import Foundation
     static let kvMaxTotalBytes = 1024 * 1024
     static let kvMaxKeys = 1024
 
-    /// UTF-8 size of everything currently in the store, and how many keys.
+    /// Apple: "The maximum length for a key string is 64 bytes using UTF8 encoding."
+    static let kvMaxKeyBytes = 64
+
+    /// UTF-8 size of a key and its value, both of which count towards the total.
     ///
     /// Only string and data values are measured; the store also accepts numbers
     /// and booleans, whose contribution is negligible next to a payload and
     /// which have no meaningful byte length to ask for.
-    private func kvUsage(excluding key: String?) -> (bytes: Int, keys: Int) {
-        var bytes = 0
+    private static func kvEntryBytes(_ key: String, _ value: Any?) -> Int {
+        let keyBytes = key.lengthOfBytes(using: .utf8)
+        if let text = value as? String { return keyBytes + text.lengthOfBytes(using: .utf8) }
+        if let data = value as? Data { return keyBytes + data.count }
+        return keyBytes
+    }
+
+    private func kvUsage() -> (bytes: Int, keys: Int) {
         let all = kvStore.dictionaryRepresentation
-        for (existingKey, existingValue) in all {
-            if existingKey == key { continue }
-            // Apple's 1 MB total covers keys as well as values.
-            bytes += existingKey.lengthOfBytes(using: .utf8)
-            if let text = existingValue as? String {
-                bytes += text.lengthOfBytes(using: .utf8)
-            } else if let data = existingValue as? Data {
-                bytes += data.count
+        return (all.reduce(0) { $0 + Self.kvEntryBytes($1.key, $1.value) }, all.count)
+    }
+
+    /// Two overlapping writes must not each measure the store before the other
+    /// has written, or together they pass a limit neither passes alone.
+    private let kvLock = NSLock()
+
+    /// Writes every pair that fits and returns the ones that did not.
+    ///
+    /// The store is measured once per call rather than once per key: measuring
+    /// walks everything in it, so a batch of N used to cost N full walks.
+    private func kvWrite(_ entries: [(key: String, value: String)]) -> [(key: String, error: CloudSyncError)] {
+        kvLock.lock()
+        defer { kvLock.unlock() }
+
+        var failures: [(key: String, error: CloudSyncError)] = []
+        var usage = kvUsage()
+
+        for (key, value) in entries {
+            let keyBytes = key.lengthOfBytes(using: .utf8)
+            if keyBytes == 0 || keyBytes > Self.kvMaxKeyBytes {
+                failures.append((key, .coded(
+                    code: CloudSyncErrorCode.invalidKey,
+                    message: "An iCloud key-value store key must be 1-\(Self.kvMaxKeyBytes) UTF-8 bytes "
+                        + "(got \(keyBytes)).",
+                    info: [:]
+                )))
+                continue
             }
+
+            let bytes = value.lengthOfBytes(using: .utf8)
+            // Apple's per-key ceiling is 1 MB. Enforce it here with a typed error
+            // rather than letting the write vanish server-side with no signal.
+            if bytes > Self.kvMaxBytesPerKey {
+                failures.append((key, .coded(
+                    code: CloudSyncErrorCode.payloadTooLarge,
+                    message: "Value is \(bytes) bytes; the iCloud key-value store allows "
+                        + "\(Self.kvMaxBytesPerKey) per key.",
+                    info: ["limitBytes": Self.kvMaxBytesPerKey, "actualBytes": bytes]
+                )))
+                continue
+            }
+
+            let existing = kvStore.object(forKey: key)
+            // The 1 MB *total* is the limit that actually bites: a handful of large
+            // values silently starves every other key, and the only signal is a
+            // quota-violation notification that arrives long after the write was
+            // reported as successful.
+            let projected = usage.bytes + keyBytes + bytes
+                - (existing == nil ? 0 : Self.kvEntryBytes(key, existing))
+            if projected > Self.kvMaxTotalBytes {
+                failures.append((key, .coded(
+                    code: CloudSyncErrorCode.quotaExceeded,
+                    message: "This write would put the iCloud key-value store at \(projected) bytes, "
+                        + "over its \(Self.kvMaxTotalBytes)-byte total. Route larger values to "
+                        + "CloudKit or Drive - the store facade's tiering does this for you.",
+                    info: ["limitBytes": Self.kvMaxTotalBytes, "actualBytes": projected]
+                )))
+                continue
+            }
+
+            if existing == nil && usage.keys >= Self.kvMaxKeys {
+                failures.append((key, .coded(
+                    code: CloudSyncErrorCode.quotaExceeded,
+                    message: "The iCloud key-value store already holds \(usage.keys) keys, its "
+                        + "documented maximum of \(Self.kvMaxKeys).",
+                    info: ["limitBytes": Self.kvMaxKeys, "actualBytes": usage.keys + 1]
+                )))
+                continue
+            }
+
+            kvStore.set(value, forKey: key)
+            usage = (projected, usage.keys + (existing == nil ? 1 : 0))
         }
-        return (bytes, all.count)
+
+        // Schedules an upload; it does NOT confirm one. Callers are told this in
+        // the JS docs so nobody reads a resolved promise as "stored in iCloud".
+        kvStore.synchronize()
+        return failures
     }
 
     @objc public func kvSetItem(
@@ -352,56 +538,38 @@ import Foundation
         resolve: @escaping (Any?) -> Void,
         reject: @escaping (String, String, NSError?) -> Void
     ) {
-        let bytes = value.lengthOfBytes(using: .utf8)
-        // Apple's per-key ceiling is 1 MB. Enforce it here with a typed error
-        // rather than letting the write vanish server-side with no signal.
-        if bytes > Self.kvMaxBytesPerKey {
-            let error = CloudSyncError.coded(
-                code: CloudSyncErrorCode.payloadTooLarge,
-                message: "Value is \(bytes) bytes; the iCloud key-value store allows "
-                    + "\(Self.kvMaxBytesPerKey) per key.",
-                info: ["limitBytes": Self.kvMaxBytesPerKey, "actualBytes": bytes]
-            )
+        if let error = kvWrite([(key, value)]).first?.error {
             reject(error.code, error.message, error.asNSError)
             return
         }
-
-        let isNewKey = kvStore.object(forKey: key) == nil
-        let usage = kvUsage(excluding: key)
-
-        // The 1 MB *total* is the limit that actually bites: a handful of large
-        // values silently starves every other key, and the only signal is a
-        // quota-violation notification that arrives long after the write was
-        // reported as successful.
-        let projected = usage.bytes + key.lengthOfBytes(using: .utf8) + bytes
-        if projected > Self.kvMaxTotalBytes {
-            let error = CloudSyncError.coded(
-                code: CloudSyncErrorCode.quotaExceeded,
-                message: "This write would put the iCloud key-value store at \(projected) bytes, "
-                    + "over its \(Self.kvMaxTotalBytes)-byte total. Route larger values to "
-                    + "CloudKit or Drive - the store facade's tiering does this for you.",
-                info: ["limitBytes": Self.kvMaxTotalBytes, "actualBytes": projected]
-            )
-            reject(error.code, error.message, error.asNSError)
-            return
-        }
-
-        if isNewKey && usage.keys >= Self.kvMaxKeys {
-            let error = CloudSyncError.coded(
-                code: CloudSyncErrorCode.quotaExceeded,
-                message: "The iCloud key-value store already holds \(usage.keys) keys, its "
-                    + "documented maximum of \(Self.kvMaxKeys).",
-                info: ["limitBytes": Self.kvMaxKeys, "actualBytes": usage.keys + 1]
-            )
-            reject(error.code, error.message, error.asNSError)
-            return
-        }
-
-        kvStore.set(value, forKey: key)
-        // Schedules an upload; it does NOT confirm one. Callers are told this in
-        // the JS docs so nobody reads a resolved promise as "stored in iCloud".
-        kvStore.synchronize()
         resolve(nil)
+    }
+
+    /// Every one of `keys` that exists, by key.
+    @objc public func kvGetItems(
+        _ keys: [String],
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        // Not a Swift dictionary: it treats two Unicode spellings of one text as
+        // the same key, while the store and JavaScript keep them apart.
+        let items = NSMutableDictionary()
+        for key in keys {
+            if let text = kvStore.string(forKey: key) { items.setObject(text, forKey: key as NSString) }
+        }
+        resolve(items)
+    }
+
+    /// Writes `values[i]` under `keys[i]`. Resolves the keys that failed, empty
+    /// when all of them were written.
+    @objc public func kvSetItems(
+        _ keys: [String],
+        values: [String],
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        resolve(kvWrite(Array(zip(keys, values)).map { (key: $0.0, value: $0.1) })
+            .map { Self.failurePayload($0.key, $0.error) })
     }
 
     @objc public func kvRemoveItem(
@@ -409,8 +577,18 @@ import Foundation
         resolve: @escaping (Any?) -> Void,
         reject: @escaping (String, String, NSError?) -> Void
     ) {
-        kvStore.removeObject(forKey: key)
+        kvRemoveItems([key], resolve: resolve, reject: reject)
+    }
+
+    @objc public func kvRemoveItems(
+        _ keys: [String],
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        kvLock.lock()
+        for key in keys { kvStore.removeObject(forKey: key) }
         kvStore.synchronize()
+        kvLock.unlock()
         resolve(nil)
     }
 
@@ -456,7 +634,7 @@ import Foundation
         resolve: @escaping (Any?) -> Void,
         reject: @escaping (String, String, NSError?) -> Void
     ) {
-        let usage = kvUsage(excluding: nil)
+        let usage = kvUsage()
         resolve([
             "usedBytes": usage.bytes,
             "totalBytes": Self.kvMaxTotalBytes,
@@ -578,6 +756,328 @@ import Foundation
             : record[Self.valueField] as? String
     }
 
+    // MARK: - Record batches
+    //
+    // Reading or writing one record at a time costs one round trip and one unit
+    // of the rate-limit budget each. Everything below goes through CloudKit's
+    // batch operations instead, and the single-record methods are batches of one.
+
+    /// CloudKit's documented ceiling on records per operation.
+    static let maxBatchRecords = 400
+    /// CloudKit refuses a modify request above 2 MB. Kept below that, since
+    /// record metadata counts towards it and is not measured here.
+    static let maxBatchBytes = 1_500_000
+
+    /// Bounded, so a large batch does not trip the rate limiter by itself.
+    private let batchQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "RNCloudSync.batches"
+        queue.maxConcurrentOperationCount = 3
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    /// Someone is waiting on these. At the default quality of service the system
+    /// may hold a request back until it finds it convenient, and the default
+    /// resource timeout is seven days - offline, a read simply never answered.
+    private static func expedite(_ operation: CKDatabaseOperation) {
+        let configuration = CKOperation.Configuration()
+        configuration.qualityOfService = .userInitiated
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 120
+        operation.configuration = configuration
+        operation.qualityOfService = .userInitiated
+    }
+
+    /// Collects one outcome per record across however many operations a batch
+    /// is split into.
+    private final class RecordBatch {
+        enum Outcome {
+            /// Read, written or deleted. Carries the record for a read, nil when absent.
+            case done(CKRecord?)
+            case failed(CloudSyncError)
+        }
+
+        let group = DispatchGroup()
+        private let lock = NSLock()
+        private var outcomes: [String: Outcome] = [:]
+
+        /// The first outcome of a record stands.
+        func settle(_ name: String, _ outcome: Outcome) {
+            lock.lock()
+            if outcomes[name] == nil { outcomes[name] = outcome }
+            lock.unlock()
+        }
+
+        func outcome(_ name: String) -> Outcome? {
+            lock.lock()
+            defer { lock.unlock() }
+            return outcomes[name]
+        }
+    }
+
+    /// What a batch operation does with its records.
+    private enum BatchAction {
+        case fetch([CKRecord.ID])
+        case save([CKRecord])
+        case delete([CKRecord.ID])
+
+        var names: [String] {
+            switch self {
+            case let .fetch(ids), let .delete(ids): return ids.map { $0.recordName }
+            case let .save(records): return records.map { $0.recordID.recordName }
+            }
+        }
+
+        /// The records `isIncluded` accepts, in at most two parts.
+        func halves(where isIncluded: (String) -> Bool) -> [BatchAction] {
+            func split<T>(_ items: [T]) -> [[T]] {
+                let middle = (items.count + 1) / 2
+                return [Array(items[..<middle]), Array(items[middle...])].filter { !$0.isEmpty }
+            }
+            switch self {
+            case let .fetch(ids): return split(ids.filter { isIncluded($0.recordName) }).map { .fetch($0) }
+            case let .delete(ids): return split(ids.filter { isIncluded($0.recordName) }).map { .delete($0) }
+            case let .save(records):
+                return split(records.filter { isIncluded($0.recordID.recordName) }).map { .save($0) }
+            }
+        }
+    }
+
+    private func run(_ action: BatchAction, on database: CKDatabase, into batch: RecordBatch) {
+        let names = action.names
+        // CloudKit calls an operation's blocks one after another, so this needs no lock.
+        var isTooLarge = false
+
+        let settle: (CKRecord.ID, Result<CKRecord?, Error>) -> Void = { id, result in
+            switch result {
+            case let .success(record):
+                batch.settle(id.recordName, .done(record))
+            case let .failure(error):
+                let code = (error as? CKError)?.code
+                if code == .limitExceeded && names.count > 1 {
+                    // The request was too large, which says nothing about this record.
+                    isTooLarge = true
+                    return
+                }
+                if code == .unknownItem {
+                    switch action {
+                    // Absent is an answer to a read, and the end state a delete asks for.
+                    case .fetch, .delete:
+                        batch.settle(id.recordName, .done(nil))
+                        return
+                    case .save: break
+                    }
+                }
+                batch.settle(id.recordName, .failed(CloudSyncError.from(error)))
+            }
+        }
+
+        let finish: (Result<Void, Error>) -> Void = { [weak self] result in
+            defer { batch.group.leave() }
+            var failure: Error?
+            if case let .failure(error) = result { failure = error }
+            if (failure as? CKError)?.code == .limitExceeded { isTooLarge = true }
+
+            if isTooLarge && names.count > 1, let self = self {
+                for half in action.halves(where: { batch.outcome($0) == nil }) {
+                    self.run(half, on: database, into: batch)
+                }
+                return
+            }
+            // A failure of the operation as a whole (no account, no network) is
+            // reported here alone, without a word about each record. And a record
+            // CloudKit never mentioned is not known to be absent.
+            let error = failure.map { CloudSyncError.from($0) } ?? .coded(
+                code: CloudSyncErrorCode.unknown,
+                message: "CloudKit reported no outcome for this record.",
+                info: [:]
+            )
+            for name in names { batch.settle(name, .failed(error)) }
+        }
+
+        let operation: CKDatabaseOperation
+        switch action {
+        case let .fetch(ids):
+            let fetch = CKFetchRecordsOperation(recordIDs: ids)
+            // Without this, reading a value also downloads every asset stored on
+            // the same record.
+            fetch.desiredKeys = [Self.valueField]
+            fetch.perRecordResultBlock = { settle($0, $1.map { Optional($0) }) }
+            fetch.fetchRecordsResultBlock = finish
+            operation = fetch
+        case let .save(records):
+            let save = CKModifyRecordsOperation(recordsToSave: records, recordIDsToDelete: nil)
+            // Last-write-wins, matching the REST client so both platforms
+            // resolve concurrent writes the same way. `.ifServerRecordUnchanged`
+            // would fail routine two-device writes on a change-tag conflict.
+            save.savePolicy = .changedKeys
+            // One bad record must not take the rest of the batch down with it.
+            save.isAtomic = false
+            save.perRecordSaveBlock = { settle($0, $1.map { Optional($0) }) }
+            save.modifyRecordsResultBlock = finish
+            operation = save
+        case let .delete(ids):
+            let delete = CKModifyRecordsOperation(recordsToSave: nil, recordIDsToDelete: ids)
+            delete.isAtomic = false
+            delete.perRecordDeleteBlock = { settle($0, $1.map { nil }) }
+            delete.modifyRecordsResultBlock = finish
+            operation = delete
+        }
+
+        Self.expedite(operation)
+        operation.database = database
+        batch.group.enter()
+        batchQueue.addOperation(operation)
+    }
+
+    /// Runs `actions` and hands over the finished batch.
+    private func runBatch(
+        _ actions: [BatchAction],
+        on database: CKDatabase,
+        into batch: RecordBatch,
+        completion: @escaping (RecordBatch) -> Void
+    ) {
+        for action in actions { run(action, on: database, into: batch) }
+        batch.group.notify(queue: .global(qos: .userInitiated)) { completion(batch) }
+    }
+
+    private static func chunked<T>(_ items: [T]) -> [[T]] {
+        return stride(from: 0, to: items.count, by: maxBatchRecords).map {
+            Array(items[$0..<min($0 + maxBatchRecords, items.count)])
+        }
+    }
+
+    /// The ids of `names`, each once. A name CloudKit would refuse - by raising an
+    /// exception - becomes that record's own failure.
+    private func recordIDs(
+        _ names: [String], _ zoneName: String?, _ batch: RecordBatch
+    ) throws -> [CKRecord.ID] {
+        if let zoneName = zoneName { try Self.validateZoneName(zoneName) }
+        var seen = Set<String>()
+        return names.compactMap { name in
+            guard seen.insert(name).inserted else { return nil }
+            do {
+                return try recordID(name, zoneName)
+            } catch {
+                batch.settle(name, .failed(CloudSyncError.from(error)))
+                return nil
+            }
+        }
+    }
+
+    /// One failed record of a batch, as JS receives it.
+    private static func failurePayload(_ name: String, _ error: CloudSyncError) -> [String: Any] {
+        var payload = error.info
+        payload["key"] = name
+        payload["code"] = error.code
+        payload["message"] = error.message
+        return payload
+    }
+
+    private static func failures(of names: [String], in batch: RecordBatch) -> [[String: Any]] {
+        var seen = Set<String>()
+        return names.compactMap { name in
+            guard seen.insert(name).inserted, case let .failed(error)? = batch.outcome(name) else { return nil }
+            return failurePayload(name, error)
+        }
+    }
+
+    private func fetchRecords(
+        _ recordType: String, _ names: [String], _ zoneName: String?,
+        completion: @escaping (RecordBatch) -> Void
+    ) throws {
+        let database = try requireDatabase()
+        try Self.validateRecordType(recordType)
+        let batch = RecordBatch()
+        let ids = try recordIDs(names, zoneName, batch)
+        runBatch(Self.chunked(ids).map { .fetch($0) }, on: database, into: batch, completion: completion)
+    }
+
+    private func saveRecords(
+        _ recordType: String, _ entries: [(name: String, value: String)], _ zoneName: String?, encrypted: Bool,
+        completion: @escaping (RecordBatch) -> Void
+    ) throws {
+        let database = try requireDatabase()
+        try Self.validateRecordType(recordType)
+        let batch = RecordBatch()
+        // CloudKit refuses the same record twice in one operation. The last value wins.
+        let values = Dictionary(entries.map { ($0.name, $0.value) }, uniquingKeysWith: { $1 })
+
+        var actions: [BatchAction] = []
+        var records: [CKRecord] = []
+        var recordsBytes = 0
+        for id in try recordIDs(entries.map { $0.name }, zoneName, batch) {
+            let value = values[id.recordName] ?? ""
+            let bytes = value.lengthOfBytes(using: .utf8)
+            if bytes > Self.maxRecordBytes {
+                batch.settle(id.recordName, .failed(.coded(
+                    code: CloudSyncErrorCode.payloadTooLarge,
+                    message: "Value is \(bytes) bytes; CloudKit records are limited to \(Self.maxRecordBytes). "
+                        + "Use the store facade with tiering enabled to route large values to a CKAsset.",
+                    info: ["limitBytes": Self.maxRecordBytes, "actualBytes": bytes]
+                )))
+                continue
+            }
+            let record = CKRecord(recordType: recordType, recordID: id)
+            if encrypted {
+                record.encryptedValues[Self.valueField] = value as CKRecordValue
+            } else {
+                record[Self.valueField] = value as CKRecordValue
+            }
+            if !records.isEmpty
+                && (records.count == Self.maxBatchRecords || recordsBytes + bytes > Self.maxBatchBytes) {
+                actions.append(.save(records))
+                records = []
+                recordsBytes = 0
+            }
+            records.append(record)
+            recordsBytes += bytes
+        }
+        if !records.isEmpty { actions.append(.save(records)) }
+        runBatch(actions, on: database, into: batch, completion: completion)
+    }
+
+    private func deleteRecords(
+        _ names: [String], _ zoneName: String?, completion: @escaping (RecordBatch) -> Void
+    ) throws {
+        let database = try requireDatabase()
+        let batch = RecordBatch()
+        let ids = try recordIDs(names, zoneName, batch)
+        runBatch(Self.chunked(ids).map { .delete($0) }, on: database, into: batch, completion: completion)
+    }
+
+    /// A read outcome with the record type checked.
+    ///
+    /// The record type is part of the read contract, not just the write. A record
+    /// name is shared across types, so without this a `KVBlob` (or any other type)
+    /// occupying an encrypted provider's `rncs-enc.<key>` name was read as if it
+    /// were an `EncryptedKVBlob` - a downgrade the caller cannot see.
+    private static func readOutcome(
+        _ name: String, _ recordType: String, in batch: RecordBatch
+    ) -> Result<CKRecord?, CloudSyncError> {
+        switch batch.outcome(name) {
+        case let .done(record)?:
+            if let record = record, record.recordType != recordType {
+                return .failure(.coded(
+                    code: CloudSyncErrorCode.invalidKey,
+                    message: "Record '\(name)' has type '\(record.recordType)', not the "
+                        + "expected '\(recordType)'. It was not read.",
+                    info: [:]
+                ))
+            }
+            return .success(record)
+        case let .failed(error)?:
+            return .failure(error)
+        case nil:
+            return .failure(.coded(
+                code: CloudSyncErrorCode.unknown,
+                message: "CloudKit reported no outcome for this record.",
+                info: [:]
+            ))
+        }
+    }
+
     @objc public func ckGetRecord(
         _ recordType: String,
         recordName: String,
@@ -587,37 +1087,50 @@ import Foundation
         reject: @escaping (String, String, NSError?) -> Void
     ) {
         do {
-            let database = try requireDatabase()
-            try Self.validateRecordType(recordType)
-            database.fetch(withRecordID: try recordID(recordName, zoneName)) { record, error in
-                if let error = error {
-                    // A missing record is a normal outcome, not a failure - but
-                    // it must be distinguished from every other error, which is
-                    // exactly what a blanket `catch { return nil }` destroys.
-                    if let ckError = error as? CKError, ckError.code == .unknownItem {
-                        resolve(nil)
-                        return
-                    }
-                    let mapped = CloudSyncError.from(error)
-                    reject(mapped.code, mapped.message, mapped.asNSError)
-                    return
-                }
-                // The record type is part of the read contract, not just the
-                // write. A record name is shared across types, so without this
-                // a `KVBlob` (or any other type) occupying an encrypted
-                // provider's `rncs-enc.<key>` name was read as if it were an
-                // `EncryptedKVBlob` - a downgrade the caller cannot see.
-                if let record = record, record.recordType != recordType {
-                    let error = CloudSyncError.coded(
-                        code: CloudSyncErrorCode.invalidKey,
-                        message: "Record '\(recordName)' has type '\(record.recordType)', not the "
-                            + "expected '\(recordType)'. It was not read.",
-                        info: [:]
-                    )
+            try fetchRecords(recordType, [recordName], zoneName) { batch in
+                switch Self.readOutcome(recordName, recordType, in: batch) {
+                case let .success(record):
+                    resolve(Self.readValue(record, encrypted: encrypted))
+                case let .failure(error):
                     reject(error.code, error.message, error.asNSError)
-                    return
                 }
-                resolve(Self.readValue(record, encrypted: encrypted))
+            }
+        } catch {
+            let mapped = CloudSyncError.from(error)
+            reject(mapped.code, mapped.message, mapped.asNSError)
+        }
+    }
+
+    /// Reads many records. Resolves one entry per distinct name: `{key}` for an
+    /// absent record, `{key, value, modifiedAt}` for a present one, and
+    /// `{key, code, message}` for one that could not be read.
+    @objc public func ckGetRecords(
+        _ recordType: String,
+        recordNames: [String],
+        zoneName: String?,
+        encrypted: Bool,
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        do {
+            try fetchRecords(recordType, recordNames, zoneName) { batch in
+                var seen = Set<String>()
+                resolve(recordNames.compactMap { name -> [String: Any]? in
+                    guard seen.insert(name).inserted else { return nil }
+                    switch Self.readOutcome(name, recordType, in: batch) {
+                    case let .success(record):
+                        var entry: [String: Any] = ["key": name]
+                        if let value = Self.readValue(record, encrypted: encrypted) {
+                            entry["value"] = value
+                            if let modified = record?.modificationDate {
+                                entry["modifiedAt"] = (modified.timeIntervalSince1970 * 1000).rounded()
+                            }
+                        }
+                        return entry
+                    case let .failure(error):
+                        return Self.failurePayload(name, error)
+                    }
+                })
             }
         } catch {
             let mapped = CloudSyncError.from(error)
@@ -639,48 +1152,39 @@ import Foundation
         resolve: @escaping (Any?) -> Void,
         reject: @escaping (String, String, NSError?) -> Void
     ) {
-        let bytes = value.lengthOfBytes(using: .utf8)
-        if bytes > Self.maxRecordBytes {
-            let error = CloudSyncError.coded(
-                code: CloudSyncErrorCode.payloadTooLarge,
-                message: "Value is \(bytes) bytes; CloudKit records are limited to \(Self.maxRecordBytes). "
-                    + "Use the store facade with tiering enabled to route large values to a CKAsset.",
-                info: ["limitBytes": Self.maxRecordBytes, "actualBytes": bytes]
-            )
-            reject(error.code, error.message, error.asNSError)
-            return
-        }
-
         do {
-            let database = try requireDatabase()
-            try Self.validateRecordType(recordType)
-            let id = try recordID(recordName, zoneName)
-            let record = CKRecord(recordType: recordType, recordID: id)
-            if encrypted {
-                record.encryptedValues[Self.valueField] = value as CKRecordValue
-            } else {
-                record[Self.valueField] = value as CKRecordValue
-            }
-
-            let operation = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
-            // Last-write-wins, matching the REST client so both platforms
-            // resolve concurrent writes the same way. `.ifServerRecordUnchanged`
-            // would fail routine two-device writes on a change-tag conflict.
-            operation.savePolicy = .changedKeys
-
-            operation.modifyRecordsResultBlock = { result in
+            try saveRecords(recordType, [(recordName, value)], zoneName, encrypted: encrypted) { batch in
                 // Inspecting this result is the entire point. Discarding it -
                 // which both cryptoc's module and jacobp100's library did - turns
                 // every failed write into a reported success.
-                switch result {
-                case .success:
-                    resolve(nil)
-                case let .failure(error):
-                    let mapped = CloudSyncError.from(error)
-                    reject(mapped.code, mapped.message, mapped.asNSError)
+                if case let .failed(error)? = batch.outcome(recordName) {
+                    reject(error.code, error.message, error.asNSError)
+                    return
                 }
+                resolve(nil)
             }
-            database.add(operation)
+        } catch {
+            let mapped = CloudSyncError.from(error)
+            reject(mapped.code, mapped.message, mapped.asNSError)
+        }
+    }
+
+    /// Writes `values[i]` to `recordNames[i]`. Resolves the records that failed,
+    /// empty when all of them were saved.
+    @objc public func ckSaveRecords(
+        _ recordType: String,
+        recordNames: [String],
+        values: [String],
+        zoneName: String?,
+        encrypted: Bool,
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        do {
+            let entries = zip(recordNames, values).map { (name: $0, value: $1) }
+            try saveRecords(recordType, entries, zoneName, encrypted: encrypted) { batch in
+                resolve(Self.failures(of: recordNames, in: batch))
+            }
         } catch {
             let mapped = CloudSyncError.from(error)
             reject(mapped.code, mapped.message, mapped.asNSError)
@@ -694,19 +1198,29 @@ import Foundation
         reject: @escaping (String, String, NSError?) -> Void
     ) {
         do {
-            let database = try requireDatabase()
-            database.delete(withRecordID: try recordID(recordName, zoneName)) { _, error in
-                if let error = error {
-                    // Already gone is the desired end state.
-                    if let ckError = error as? CKError, ckError.code == .unknownItem {
-                        resolve(true)
-                        return
-                    }
-                    let mapped = CloudSyncError.from(error)
-                    reject(mapped.code, mapped.message, mapped.asNSError)
+            try deleteRecords([recordName], zoneName) { batch in
+                if case let .failed(error)? = batch.outcome(recordName) {
+                    reject(error.code, error.message, error.asNSError)
                     return
                 }
                 resolve(true)
+            }
+        } catch {
+            let mapped = CloudSyncError.from(error)
+            reject(mapped.code, mapped.message, mapped.asNSError)
+        }
+    }
+
+    /// Resolves the records that could not be deleted, empty when all are gone.
+    @objc public func ckDeleteRecords(
+        _ recordNames: [String],
+        zoneName: String?,
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        do {
+            try deleteRecords(recordNames, zoneName) { batch in
+                resolve(Self.failures(of: recordNames, in: batch))
             }
         } catch {
             let mapped = CloudSyncError.from(error)
@@ -735,9 +1249,10 @@ import Foundation
             func run(_ operation: CKQueryOperation) {
                 operation.zoneID = zoneID
                 operation.desiredKeys = []
-                operation.recordMatchedBlock = { recordID, result in
-                    if case .success = result { names.append(recordID.recordName) }
-                }
+                Self.expedite(operation)
+                // The name counts even when the record itself could not be read:
+                // leaving it out would tell `migrate()` there was nothing to copy.
+                operation.recordMatchedBlock = { recordID, _ in names.append(recordID.recordName) }
                 operation.queryResultBlock = { result in
                     switch result {
                     case let .success(cursor):
@@ -747,6 +1262,12 @@ import Foundation
                         }
                         run(CKQueryOperation(cursor: cursor))
                     case let .failure(error):
+                        // The record type is created by the first save, so until
+                        // then there is nothing to list.
+                        if let ckError = error as? CKError, ckError.code == .unknownItem {
+                            resolve(names)
+                            return
+                        }
                         let mapped = CloudSyncError.from(error)
                         reject(mapped.code, mapped.message, mapped.asNSError)
                     }
@@ -774,14 +1295,22 @@ import Foundation
             try Self.validateZoneName(zoneName)
             let zone = CKRecordZone(zoneName: zoneName)
             let operation = CKModifyRecordZonesOperation(recordZonesToSave: [zone], recordZoneIDsToDelete: nil)
+            Self.expedite(operation)
+            // CloudKit can report the failure of the zone here alone, and then call
+            // the operation as a whole a success.
+            var zoneError: Error?
+            operation.perRecordZoneSaveBlock = { _, result in
+                if case let .failure(error) = result { zoneError = error }
+            }
             operation.modifyRecordZonesResultBlock = { result in
-                switch result {
-                case .success:
+                var failure = zoneError
+                if case let .failure(error) = result { failure = zoneError ?? error }
+                guard let failure = failure else {
                     resolve(nil)
-                case let .failure(error):
-                    let mapped = CloudSyncError.from(error)
-                    reject(mapped.code, mapped.message, mapped.asNSError)
+                    return
                 }
+                let mapped = CloudSyncError.from(failure)
+                reject(mapped.code, mapped.message, mapped.asNSError)
             }
             database.add(operation)
         } catch {
@@ -799,14 +1328,22 @@ import Foundation
             let database = try requireDatabase()
             let zoneID = try self.zoneID(zoneName)
             let operation = CKModifyRecordZonesOperation(recordZonesToSave: nil, recordZoneIDsToDelete: [zoneID])
+            Self.expedite(operation)
+            // CloudKit can report the failure of the zone here alone, and then call
+            // the operation as a whole a success.
+            var zoneError: Error?
+            operation.perRecordZoneDeleteBlock = { _, result in
+                if case let .failure(error) = result { zoneError = error }
+            }
             operation.modifyRecordZonesResultBlock = { result in
-                switch result {
-                case .success:
+                var failure = zoneError
+                if case let .failure(error) = result { failure = zoneError ?? error }
+                guard let failure = failure else {
                     resolve(nil)
-                case let .failure(error):
-                    let mapped = CloudSyncError.from(error)
-                    reject(mapped.code, mapped.message, mapped.asNSError)
+                    return
                 }
+                let mapped = CloudSyncError.from(failure)
+                reject(mapped.code, mapped.message, mapped.asNSError)
             }
             database.add(operation)
         } catch {
@@ -824,7 +1361,9 @@ import Foundation
     /// it. Without this the `ERR_CANCELLED` code in the shared error vocabulary
     /// had no way of ever being produced, and a user who started a 500 MB
     /// backup by mistake had to wait it out or kill the app.
-    private var activeAssetOperations: [String: CKOperation] = [:]
+    ///
+    /// Several at once for one key: two screens can ask for the same asset.
+    private var activeAssetOperations: [String: [CKOperation]] = [:]
     private let assetOperationLock = NSLock()
 
     private static func transferKey(_ recordName: String, _ fieldName: String) -> String {
@@ -833,7 +1372,7 @@ import Foundation
 
     private func trackOperation(_ operation: CKOperation, recordName: String, fieldName: String) {
         assetOperationLock.lock()
-        activeAssetOperations[Self.transferKey(recordName, fieldName)] = operation
+        activeAssetOperations[Self.transferKey(recordName, fieldName), default: []].append(operation)
         assetOperationLock.unlock()
     }
 
@@ -845,25 +1384,24 @@ import Foundation
         let key = Self.transferKey(recordName, fieldName)
         assetOperationLock.lock()
         defer { assetOperationLock.unlock() }
-        guard activeAssetOperations[key] === old else { return false }
-        activeAssetOperations[key] = new
+        guard let index = activeAssetOperations[key]?.firstIndex(where: { $0 === old }) else { return false }
+        activeAssetOperations[key]?[index] = new
         return true
     }
 
-    /// Removes `operation` only if it is still the tracked one. A second
-    /// transfer of the same record+field replaces the entry, and the first one
-    /// finishing must not untrack the second - that made the still-running
-    /// transfer uncancellable (`ckCancelAsset` resolved false).
+    /// Removes `operation` alone: another transfer of the same record+field may
+    /// still be running, and has to stay cancellable.
     private func untrackOperation(_ operation: CKOperation, recordName: String, fieldName: String) {
         let key = Self.transferKey(recordName, fieldName)
         assetOperationLock.lock()
-        if activeAssetOperations[key] === operation {
+        activeAssetOperations[key]?.removeAll { $0 === operation }
+        if activeAssetOperations[key]?.isEmpty == true {
             activeAssetOperations.removeValue(forKey: key)
         }
         assetOperationLock.unlock()
     }
 
-    /// Cancels an in-flight `ckSaveAsset`/`ckFetchAsset`.
+    /// Cancels every in-flight `ckSaveAsset`/`ckFetchAsset` of this record+field.
     ///
     /// Resolves true when there was something to cancel. The cancelled
     /// operation's own promise rejects with `ERR_CANCELLED`, since CloudKit
@@ -876,14 +1414,14 @@ import Foundation
         reject: @escaping (String, String, NSError?) -> Void
     ) {
         assetOperationLock.lock()
-        let operation = activeAssetOperations.removeValue(forKey: Self.transferKey(recordName, fieldName))
+        let operations = activeAssetOperations.removeValue(forKey: Self.transferKey(recordName, fieldName))
         assetOperationLock.unlock()
 
-        guard let operation = operation else {
+        guard let operations = operations else {
             resolve(false)
             return
         }
-        operation.cancel()
+        operations.forEach { $0.cancel() }
         resolve(true)
     }
 
@@ -950,18 +1488,25 @@ import Foundation
                 ])
             }
 
+            // CloudKit can report the failure of the record here alone, and then
+            // call the operation as a whole a success.
+            var recordError: Error?
+            operation.perRecordSaveBlock = { _, result in
+                if case let .failure(error) = result { recordError = error }
+            }
             operation.modifyRecordsResultBlock = { [weak self, unowned operation] result in
                 self?.untrackOperation(operation, recordName: recordName, fieldName: fieldName)
-                switch result {
-                case .success:
+                var failure = recordError
+                if case let .failure(error) = result { failure = recordError ?? error }
+                guard let failure = failure else {
                     resolve(nil)
-                case let .failure(error):
-                    // A cancelled operation arrives here as
-                    // CKError.operationCancelled, which the mapper turns into
-                    // ERR_CANCELLED - so `ckCancelAsset` needs no special case.
-                    let mapped = CloudSyncError.from(error)
-                    reject(mapped.code, mapped.message, mapped.asNSError)
+                    return
                 }
+                // A cancelled operation arrives here as
+                // CKError.operationCancelled, which the mapper turns into
+                // ERR_CANCELLED - so `ckCancelAsset` needs no special case.
+                let mapped = CloudSyncError.from(failure)
+                reject(mapped.code, mapped.message, mapped.asNSError)
             }
             trackOperation(operation, recordName: recordName, fieldName: fieldName)
             database.add(operation)
@@ -1043,6 +1588,7 @@ import Foundation
     ) -> CKDatabaseOperation {
         let operation = CKFetchRecordsOperation(recordIDs: [id])
         operation.desiredKeys = [Self.sizeField(fieldName)]
+        Self.expedite(operation)
 
         // Best-effort means exactly one call to `completion`, from whichever
         // block actually fires - never zero. Only `perRecordResultBlock` was
@@ -1109,25 +1655,39 @@ import Foundation
             .appendingPathComponent("rncs-asset-\(digest)", isDirectory: false)
     }
 
-    /// Clears `destination` so a copy can land there, refusing to delete a
-    /// directory.
+    /// Puts a copy of `source` at `destination`, replacing a file that is there.
     ///
-    /// Both download paths replace an existing file at the caller's
-    /// destination. `removeItem` is recursive, so a destination that named a
-    /// directory - `FileSystem.documentDirectory`, say, by someone reading
-    /// `destinationUri` as "put it in here" - wiped that whole directory before
-    /// the copy. The type is read without following symlinks: a symlink is
-    /// replaced (the link, not its target), which is what a copy-to-path means.
+    /// The copy is made beside the destination first and then renamed over it, so
+    /// a copy that fails half way (a full disk) leaves the previous file alone.
+    static func replaceFile(at destination: URL, withCopyOf source: URL) throws {
+        let fileManager = FileManager.default
+        let staging = try fileManager.url(
+            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true
+        )
+        defer { try? fileManager.removeItem(at: staging) }
+        let copy = staging.appendingPathComponent(destination.lastPathComponent)
+        try fileManager.copyItem(at: source, to: copy)
+        if rename(copy.path, destination.path) != 0 {
+            // Another volume, or a document package over an existing one.
+            _ = try fileManager.replaceItemAt(destination, withItemAt: copy)
+        }
+    }
+
+    /// Makes sure a file can be put at `destination`, refusing a directory.
+    ///
+    /// A destination that named a directory - `FileSystem.documentDirectory`,
+    /// say, by someone reading `destinationUri` as "put it in here" - would
+    /// otherwise replace that whole directory. The type is read without following
+    /// symlinks: a symlink is replaced (the link, not its target), which is what
+    /// a copy-to-path means.
     static func prepareDestination(_ destination: URL) throws {
         let fileManager = FileManager.default
         let parent = destination.deletingLastPathComponent()
         if !fileManager.fileExists(atPath: parent.path) {
             try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        guard let attributes = try? fileManager.attributesOfItem(atPath: destination.path) else {
-            return // Nothing there.
-        }
-        if attributes[.type] as? FileAttributeType == .typeDirectory {
+        let attributes = try? fileManager.attributesOfItem(atPath: destination.path)
+        if attributes?[.type] as? FileAttributeType == .typeDirectory {
             throw CloudSyncError.coded(
                 code: CloudSyncErrorCode.unknown,
                 message: "Destination \(destination.path) is a directory. Pass a file path, not a "
@@ -1135,7 +1695,6 @@ import Foundation
                 info: [:]
             )
         }
-        try fileManager.removeItem(at: destination)
     }
 
     private func fetchAsset(
@@ -1150,6 +1709,8 @@ import Foundation
         reject: @escaping (String, String, NSError?) -> Void
     ) {
         let operation = CKFetchRecordsOperation(recordIDs: [id])
+        // Not the other assets the record may hold.
+        operation.desiredKeys = [fieldName]
         var totalBytes = knownSize
 
         // Exactly one settlement. A per-record outcome is followed by the
@@ -1214,7 +1775,7 @@ import Foundation
                     // directory fails, and making them create it first would be
                     // a pointless extra step in every export flow.
                     try Self.prepareDestination(destination)
-                    try FileManager.default.copyItem(at: url, to: destination)
+                    try Self.replaceFile(at: destination, withCopyOf: url)
                     settleResolve(destination.absoluteString)
                 } catch {
                     let mapped = CloudSyncError.from(error)
@@ -1264,8 +1825,10 @@ import Foundation
     /// Accepts both `file://` URLs and bare paths, since callers pass whichever
     /// their file-system library produced.
     static func fileURL(from uri: String) -> URL {
-        if uri.hasPrefix("file://"), let url = URL(string: uri) { return url }
-        return URL(fileURLWithPath: uri)
+        guard uri.hasPrefix("file://") else { return URL(fileURLWithPath: uri) }
+        if let url = URL(string: uri) { return url }
+        // A file URL that was never percent-encoded, e.g. with a space in it.
+        return URL(fileURLWithPath: String(uri.dropFirst("file://".count)))
     }
 
     // MARK: - iCloud Drive documents
@@ -1411,10 +1974,9 @@ import Foundation
                     error: &coordinationError
                 ) { url in
                     do {
-                        if FileManager.default.fileExists(atPath: url.path) {
-                            try FileManager.default.removeItem(at: url)
-                        }
-                        try FileManager.default.copyItem(at: source, to: url)
+                        // Never remove the old document first: that deletion syncs,
+                        // so a copy that then fails loses it on every device.
+                        try Self.replaceFile(at: url, withCopyOf: source)
                     } catch {
                         writeError = error
                     }
@@ -1457,59 +2019,18 @@ import Foundation
                 }
 
                 try FileManager.default.startDownloadingUbiquitousItem(at: source)
-
-                let deadline = Date().addingTimeInterval(Self.fetchTimeoutSeconds(timeoutMs))
-                while !self.isDownloaded(source) {
-                    if Date() >= deadline {
-                        throw CloudSyncError.coded(
-                            code: CloudSyncErrorCode.timeout,
-                            message: "'\(name)' did not finish downloading from iCloud Drive in "
-                                + "\(timeoutMs.intValue)ms. It is still downloading in the "
-                                + "background; try again shortly.",
-                            info: [:]
-                        )
-                    }
-                    // Polled rather than driven by NSMetadataQuery: a query needs
-                    // a live run loop, and this method is deliberately callable
-                    // from a background queue. The cost is that progress is not
-                    // reported byte by byte - see the JS docs, which say so
-                    // rather than inventing a number.
-                    Thread.sleep(forTimeInterval: 0.25)
-                }
-
-                guard let destinationUri = destinationUri else {
-                    resolve(source.absoluteString)
-                    return
-                }
-
-                // Copy out of the container when the caller named a destination,
-                // so they get a file the system will not later evict.
-                let destination = Self.fileURL(from: destinationUri)
-                // Naming the in-container file itself as the destination would
-                // otherwise delete it (everywhere - it is an iCloud document)
-                // and then fail the copy.
-                if Self.isSameFile(source, destination) {
-                    resolve(source.absoluteString)
-                    return
-                }
-                // Same as `ckFetchAsset`: creates a missing parent, and never
-                // deletes a directory standing at the destination.
-                try Self.prepareDestination(destination)
-
-                var coordinationError: NSError?
-                var copyError: Error?
-                NSFileCoordinator().coordinate(
-                    readingItemAt: source, options: [], error: &coordinationError
-                ) { url in
+                self.awaitDownload(
+                    of: source, name: name, timeoutMs: timeoutMs,
+                    deadline: Date().addingTimeInterval(Self.fetchTimeoutSeconds(timeoutMs))
+                ) { error in
                     do {
-                        try FileManager.default.copyItem(at: url, to: destination)
+                        if let error = error { throw error }
+                        resolve(try Self.copyOut(source, to: destinationUri).absoluteString)
                     } catch {
-                        copyError = error
+                        let mapped = CloudSyncError.from(error)
+                        reject(mapped.code, mapped.message, mapped.asNSError)
                     }
                 }
-                if let error = coordinationError ?? copyError { throw error }
-
-                resolve(destination.absoluteString)
             } catch {
                 let mapped = CloudSyncError.from(error)
                 reject(mapped.code, mapped.message, mapped.asNSError)
@@ -1517,14 +2038,71 @@ import Foundation
         }
     }
 
+    /// Calls back once `source` is on this device, or with an error at `deadline`.
+    ///
+    /// Polled rather than driven by NSMetadataQuery: a query needs a live run
+    /// loop, and this is deliberately callable from a background queue. The cost
+    /// is that progress is not reported byte by byte - see the JS docs, which say
+    /// so rather than inventing a number. Each look is scheduled separately, so a
+    /// long download does not hold a thread of the shared pool while it waits.
+    private func awaitDownload(
+        of source: URL, name: String, timeoutMs: NSNumber, deadline: Date,
+        completion: @escaping (Error?) -> Void
+    ) {
+        if isDownloaded(source) {
+            completion(nil)
+            return
+        }
+        if Date() >= deadline {
+            completion(CloudSyncError.coded(
+                code: CloudSyncErrorCode.timeout,
+                message: "'\(name)' did not finish downloading from iCloud Drive in "
+                    + "\(Int(Self.fetchTimeoutSeconds(timeoutMs) * 1000))ms. It is still downloading in the "
+                    + "background; try again shortly.",
+                info: [:]
+            ))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) {
+            self.awaitDownload(
+                of: source, name: name, timeoutMs: timeoutMs, deadline: deadline, completion: completion
+            )
+        }
+    }
+
+    /// Copies a document out of the container when the caller named a
+    /// destination, so they get a file the system will not later evict.
+    private static func copyOut(_ source: URL, to destinationUri: String?) throws -> URL {
+        guard let destinationUri = destinationUri else { return source }
+        let destination = fileURL(from: destinationUri)
+        // Naming the in-container file itself as the destination would otherwise
+        // replace an iCloud document with a copy of itself.
+        if isSameFile(source, destination) { return source }
+        // Same as `ckFetchAsset`: creates a missing parent, and never replaces a
+        // directory standing at the destination.
+        try prepareDestination(destination)
+
+        var coordinationError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(
+            readingItemAt: source, options: [], error: &coordinationError
+        ) { url in
+            do {
+                try replaceFile(at: destination, withCopyOf: url)
+            } catch {
+                copyError = error
+            }
+        }
+        if let error = coordinationError ?? copyError { throw error }
+        return destination
+    }
+
     /// Default and ceiling for `docFetch`'s wait, in milliseconds.
     static let defaultFetchTimeoutMs = 60_000.0
     static let maxFetchTimeoutMs = 60.0 * 60 * 1000
 
-    /// The wait is a polling loop that holds a GCD worker thread for its whole
-    /// duration. A NaN timeout never compared past the deadline, so it held
-    /// that thread forever; enough of them exhaust the global pool. Clamped to
-    /// an hour, NaN reads as the default.
+    /// A NaN timeout never compares past the deadline, so it would poll forever.
+    /// Clamped to an hour, NaN reads as the default.
     static func fetchTimeoutSeconds(_ timeoutMs: NSNumber) -> TimeInterval {
         let value = timeoutMs.doubleValue
         guard !value.isNaN else { return defaultFetchTimeoutMs / 1000 }
@@ -1547,6 +2125,11 @@ import Foundation
 
     /// Whether the local copy is current, i.e. safe to read.
     private func isDownloaded(_ url: URL) -> Bool {
+        // A URL remembers the values it has been asked for, and forgets them only
+        // when the main run loop turns. Off the main thread the first "not yet"
+        // would be repeated until the timeout.
+        var url = url
+        url.removeAllCachedResourceValues()
         let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
         guard let status = values?.ubiquitousItemDownloadingStatus else {
             // Not a ubiquitous item at all - a plain local file, already usable.

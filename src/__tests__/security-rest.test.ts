@@ -27,7 +27,7 @@ function makeFetch(replies: Reply[]) {
       ok: status >= 200 && status < 300,
       status,
       json: () => Promise.resolve(reply.json ?? {}),
-      text: () => Promise.resolve(reply.text ?? ''),
+      text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
       arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
       headers: new Headers(reply.headers ?? {}),
     } as unknown as Response)
@@ -42,7 +42,9 @@ describe('Drive: bearer token never leaves googleapis.com', () => {
     // A tampered (or corrupted) sessionStore entry used to receive
     // `Authorization: Bearer <token>` on the offset query.
     const persisted = new Map<string, GoogleDriveUploadSession>([
-      ['f.db', { sessionUrl: 'https://attacker.example/steal', size: 3 }],
+      ['f.db', {
+        sessionUrl: 'https://attacker.example/steal', size: 3, hashedBytes: 0, hash: 0x811c9dc5, accountId: 'acc',
+      }],
     ])
     const sessionStore: GoogleDriveSessionStore = {
       get: n => Promise.resolve(persisted.get(n) ?? null),
@@ -56,6 +58,7 @@ describe('Drive: bearer token never leaves googleapis.com', () => {
       },
     }
     const { fetchImpl, calls } = makeFetch([
+      { json: { user: { permissionId: 'acc' } } },
       { json: { files: [] } },
       { headers: { Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=ok' } },
       { status: 200, json: { id: 'new' } },
@@ -185,7 +188,7 @@ describe('CloudKit REST', () => {
     const { client } = makeCk([
       { json: { records: [{ recordName: 'other', fields: { value: { value: 'not-mine' } } }] } },
     ])
-    expect(await client.getRecord('mine')).toBeNull()
+    await expect(client.getRecord('mine')).rejects.toMatchObject({ code: ErrorCode.UNKNOWN })
   })
 
   it('refuses a record of another type under the requested name', async () => {

@@ -138,10 +138,15 @@ export interface CloudProvider {
    */
   multiGetWithMeta?: (keys: string[]) => Promise<(ItemWithMeta | null)[]>
 
-  /** Writes many key/value pairs in one go. Optional, same fallback rule. */
+  /**
+   * Writes many key/value pairs in one go. Optional, same fallback rule.
+   *
+   * When only some keys fail, reject with an error whose `failures` lists them:
+   * the store then queues or reports those keys alone instead of the whole batch.
+   */
   multiSet?: (entries: [string, string][]) => Promise<void>
 
-  /** Removes many keys in one go. Optional, same fallback rule. */
+  /** Removes many keys in one go. Optional, same rules as {@link multiSet}. */
   multiRemove?: (keys: string[]) => Promise<void>
 
   /**
@@ -159,6 +164,17 @@ export interface CloudProvider {
    * cross-account data leak.
    */
   clearCaches?: () => void
+
+  /**
+   * An opaque id for the account currently signed in, or null when it cannot be
+   * told right now. Stable for one account across launches, different for
+   * another. Never shown to anyone, only compared.
+   *
+   * The store stamps queued writes with it, so a write queued for one account
+   * is dropped instead of delivered once another has signed in, including while
+   * the app was not running. Called on the write path: cache the answer.
+   */
+  getAccountId?: () => Promise<string | null>
 
   onRemoteChange?: (listener: (e: RemoteChangeEvent) => void) => Unsubscribe
 
@@ -218,6 +234,13 @@ export interface OutboxEntry {
    * can say *why* something is still queued rather than only that it is.
    */
   lastErrorCode?: string
+  /** The account the write was made for, when the provider could tell. */
+  accountId?: string
+  /**
+   * Kept in memory only: a removal for a provider that was signed out at the
+   * time and cannot name its account. After a restart it could be anybody's.
+   */
+  sessionOnly?: boolean
 }
 
 /** Why the store gave up on a queued write. Reported through {@link CloudStoreOptions.onDropped}. */
@@ -355,6 +378,9 @@ export interface CloudStoreOptions {
   outboxMaxEntries?: number
   /**
    * Give up on a queued write after this many failed attempts. Default 12.
+   *
+   * Being offline does not count: an attempt that never reached the server says
+   * nothing about the write, so only {@link outboxMaxAgeMs} bounds that.
    *
    * After the n-th failure the next retry waits 2^n seconds, capped at five
    * minutes (or the server's `Retry-After`, when it sends one). With the

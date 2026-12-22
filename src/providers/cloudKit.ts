@@ -7,6 +7,7 @@ import {
 } from '../internal/cloudKitRest'
 import { CloudSyncError, ErrorCode, normalizeError, unsupportedPlatform } from '../errors'
 import { toAccountStatus } from '../internal/enums'
+import { getNativeRecords, throwIfFailed } from '../internal/nativeBatch'
 import { base64ToBytes, bytesToBase64 } from '../internal/base64'
 import type {
   AccountChangeEvent,
@@ -22,6 +23,7 @@ import type {
 } from '../specs/NativeRNCloudSync'
 
 const NAME = 'cloudKit' as const
+const RECORD_TYPE = 'KVBlob'
 
 /**
  * CloudKit private database.
@@ -102,15 +104,21 @@ export const cloudKit: CloudProvider = {
         throw normalizeError(e, NAME)
       }
 
-    // Over REST there is no account-status endpoint; possession of a usable web
-    // auth token is the closest equivalent signal.
-    return isCloudKitConfigured() ? 'available' : 'noAccount'
+    // Over REST there is no account-status endpoint; possession of a web auth
+    // token is the closest equivalent signal.
+    if (!isCloudKitConfigured()) return 'noAccount'
+    try {
+      return await getCloudKitClient().hasAuthToken() ? 'available' : 'noAccount'
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
   },
 
   getItem: async (key: string) => {
     assertPlainKey(key, NAME)
     try {
-      if (isNative()) return await requireNativeModule().ckGetRecord('KVBlob', key, null, false)
+      if (isNative()) return await requireNativeModule().ckGetRecord(RECORD_TYPE, key, null, false)
       return await getCloudKitClient().getRecord(key)
     }
     catch (e) {
@@ -118,22 +126,22 @@ export const cloudKit: CloudProvider = {
     }
   },
 
-  /**
-   * Server modification time, over REST only.
-   *
-   * CloudKit returns `modified.timestamp` on every lookup, so the REST path
-   * gets it for free. The native path would need a new bridge method and a
-   * second field on every response for a value only the resolver uses, so it
-   * reports no timestamp and falls back to preference order - which is what
-   * {@link resolveByModifiedAt} is built to handle.
-   */
+  /** Which iCloud user is signed in. Over REST the token does not say, so null there. */
+  getAccountId: async () => {
+    if (!isNative()) return null
+    try {
+      return await requireNativeModule().ckGetUserId()
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  /** The value with the time the server last changed it. */
   getItemWithMeta: async (key: string) => {
     assertPlainKey(key, NAME)
-    if (isNative()) {
-      const value = await cloudKit.getItem(key)
-      return value == null ? null : { value }
-    }
     try {
+      if (isNative()) return (await getNativeRecords(RECORD_TYPE, [key], false, NAME))[0]
       return await getCloudKitClient().getRecordWithMeta(key)
     }
     catch (e) {
@@ -142,20 +150,16 @@ export const cloudKit: CloudProvider = {
   },
 
   /**
-   * Reads many records in one request, over REST.
+   * Reads many records in one request.
    *
-   * `/records/lookup` takes an array, so this is the difference between one
-   * round trip and N - and between one rate-limit budget and N.
+   * This is the difference between one round trip and N - and between one
+   * rate-limit budget and N.
    */
   multiGet: async (keys: string[]) => {
     for (const key of keys) assertPlainKey(key, NAME)
     try {
-      if (isNative()) {
-        const out: (string | null)[] = []
-        for (const key of keys)
-          out.push(await requireNativeModule().ckGetRecord('KVBlob', key, null, false))
-        return out
-      }
+      if (isNative())
+        return (await getNativeRecords(RECORD_TYPE, keys, false, NAME)).map(r => r?.value ?? null)
       return await getCloudKitClient().getRecords(keys)
     }
     catch (e) {
@@ -163,23 +167,11 @@ export const cloudKit: CloudProvider = {
     }
   },
 
-  /**
-   * Values plus server modification times, in one `/records/lookup` per 200
-   * keys over REST. Natively there is no timestamp to report (the bridge
-   * returns values only - see {@link getItemWithMeta}), so this is `multiGet`
-   * with `modifiedAt` left undefined, which the resolver handles.
-   */
+  /** {@link multiGet} with server modification times. */
   multiGetWithMeta: async (keys: string[]) => {
     for (const key of keys) assertPlainKey(key, NAME)
     try {
-      if (isNative()) {
-        const out: ({ value: string } | null)[] = []
-        for (const key of keys) {
-          const value = await requireNativeModule().ckGetRecord('KVBlob', key, null, false)
-          out.push(value == null ? null : { value })
-        }
-        return out
-      }
+      if (isNative()) return await getNativeRecords(RECORD_TYPE, keys, false, NAME)
       return await getCloudKitClient().getRecordsWithMeta(keys)
     }
     catch (e) {
@@ -191,8 +183,10 @@ export const cloudKit: CloudProvider = {
     for (const [key] of entries) assertPlainKey(key, NAME)
     try {
       if (isNative()) {
-        for (const [key, value] of entries)
-          await requireNativeModule().ckSaveRecord('KVBlob', key, value, null, false)
+        if (entries.length > 0)
+          throwIfFailed(await requireNativeModule().ckSaveRecords(
+            RECORD_TYPE, entries.map(([key]) => key), entries.map(([, value]) => value), null, false
+          ), NAME)
         return
       }
       await getCloudKitClient().saveRecords(entries)
@@ -206,7 +200,7 @@ export const cloudKit: CloudProvider = {
     for (const key of keys) assertPlainKey(key, NAME)
     try {
       if (isNative()) {
-        for (const key of keys) await requireNativeModule().ckDeleteRecord(key, null)
+        if (keys.length > 0) throwIfFailed(await requireNativeModule().ckDeleteRecords(keys, null), NAME)
         return
       }
       await getCloudKitClient().deleteRecords(keys)
@@ -226,7 +220,7 @@ export const cloudKit: CloudProvider = {
     assertPlainKey(key, NAME)
     try {
       if (isNative()) {
-        await requireNativeModule().ckSaveRecord('KVBlob', key, value, null, false)
+        await requireNativeModule().ckSaveRecord(RECORD_TYPE, key, value, null, false)
         return
       }
       await getCloudKitClient().saveRecord(key, value)
@@ -252,7 +246,7 @@ export const cloudKit: CloudProvider = {
 
   getAllKeys: async () => {
     try {
-      if (isNative()) return plainKeys(await requireNativeModule().ckQueryRecordNames('KVBlob', null))
+      if (isNative()) return plainKeys(await requireNativeModule().ckQueryRecordNames(RECORD_TYPE, null))
       return plainKeys(await getCloudKitClient().queryRecordNames())
     }
     catch (e) {
@@ -330,7 +324,14 @@ export function createCloudKitProvider(
       }
     },
 
-    getAccountStatus: () => Promise.resolve<AccountStatus>('available'),
+    getAccountStatus: async (): Promise<AccountStatus> => {
+      try {
+        return await client.hasAuthToken() ? 'available' : 'noAccount'
+      }
+      catch (e) {
+        throw normalizeError(e, name)
+      }
+    },
 
     getItem: async (key: string) => {
       assertPlainKey(key, name)
@@ -463,7 +464,14 @@ export const zones = {
 const restAssetProgressListeners = new Set<(e: AssetProgressEvent) => void>()
 
 function publishRestAssetProgress(e: AssetProgressEvent): void {
-  for (const listener of restAssetProgressListeners) listener(e)
+  for (const listener of [...restAssetProgressListeners])
+    try {
+      listener(e)
+    }
+    catch (error) {
+      // A listener that throws must not fail the transfer it is watching.
+      console.error('[RNCloudSync] An onProgress listener threw.', error)
+    }
 }
 
 /**
@@ -508,7 +516,7 @@ export const assets = {
     if (isNative()) {
       try {
         await requireNativeModule().ckSaveAsset(
-          options.recordType ?? 'KVBlob',
+          options.recordType ?? RECORD_TYPE,
           options.recordName,
           options.fieldName,
           options.fileUri,

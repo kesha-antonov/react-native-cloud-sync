@@ -26,7 +26,7 @@ function fakeFetch(replies: Reply[]) {
       ok: status >= 200 && status < 300,
       status,
       json: () => Promise.resolve(reply.json ?? {}),
-      text: () => Promise.resolve(reply.text ?? ''),
+      text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
       headers: new Headers(),
     } as unknown as Response)
   }) as unknown as typeof fetch

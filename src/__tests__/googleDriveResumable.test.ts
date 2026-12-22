@@ -20,12 +20,18 @@ interface ScriptedReply {
 function makeClient(
   replies: ScriptedReply[],
   chunkBytes?: number,
-  sessionStore?: GoogleDriveSessionStore
+  sessionStore?: GoogleDriveSessionStore,
+  account = 'acc'
 ) {
   const calls: Call[] = []
   let i = 0
 
   const fetchImpl = ((url: string, init: RequestInit) => {
+    // Whose account it is gets asked besides the scripted exchange.
+    if (url.includes('/about?'))
+      return Promise.resolve({
+        ok: true, status: 200, headers: new Headers(), json: () => Promise.resolve({ user: { permissionId: account } }),
+      } as unknown as Response)
     const reply = replies[Math.min(i, replies.length - 1)]
     i += 1
     calls.push({ url, method: init.method ?? 'GET', headers: new Headers(init.headers), body: init.body })
@@ -38,6 +44,7 @@ function makeClient(
       status,
       headers: new Headers(reply.headers ?? {}),
       json: () => Promise.resolve(reply.json ?? {}),
+      text: () => Promise.resolve(JSON.stringify(reply.json ?? {})),
       arrayBuffer: () => Promise.resolve(reply.arrayBuffer ?? new ArrayBuffer(0)),
     } as unknown as Response)
   }) as unknown as typeof fetch
@@ -63,6 +70,13 @@ function memorySessionStore(): GoogleDriveSessionStore & { data: Map<string, Goo
       return Promise.resolve()
     },
   }
+}
+
+/** A persisted session for a file with these contents, all of them sent. */
+function session(sessionUrl: string, bytes: Iterable<number>): GoogleDriveUploadSession {
+  const all = [...bytes]
+  const hash = all.reduce((h, b) => Math.imul(h ^ b, 0x01000193), 0x811c9dc5) >>> 0
+  return { sessionUrl, size: all.length, hashedBytes: all.length, hash, accountId: 'acc' }
 }
 
 /** A signal a test can flip mid-transfer, without wiring up a real AbortController. */
@@ -203,10 +217,9 @@ describe('uploadFile session persistence', () => {
 
     // The session was persisted before the first chunk went out, and a crash
     // is not a cancel, so it is still there for the next attempt.
-    expect(store.data.get('resumable.db')).toEqual({
-      sessionUrl: 'https://www.googleapis.com/upload/s/session-restart',
-      size: 7,
-    })
+    expect(store.data.get('resumable.db')).toEqual(
+      session('https://www.googleapis.com/upload/s/session-restart', bytes)
+    )
 
     // "After restart": a brand new client, sharing only the session store.
     const after = makeClient([
@@ -229,26 +242,74 @@ describe('uploadFile session persistence', () => {
 
   it('discards a persisted session once the upload it describes has finished', async () => {
     const store = memorySessionStore()
-    store.data.set('small.db', { sessionUrl: 'https://www.googleapis.com/upload/s/stale', size: 3 })
+    store.data.set('small.db', session('https://www.googleapis.com/upload/s/stale', [1, 2, 3]))
 
-    // Only one request: the offset query itself reports completion (a 200,
-    // not a 308) - the completing chunk's own response is what got lost, not
-    // the chunk. No further PUT should follow.
+    // The offset query itself reports completion (a 200, not a 308) - the
+    // completing chunk's own response is what got lost, not the chunk. After a
+    // check that the file is still there, no further PUT should follow.
     const { client, calls } = makeClient([
       { status: 200, json: { id: 'already-there' } },
+      { json: { files: [{ id: 'already-there', name: 'small.db' }] } },
+      { json: { size: '3' } },
     ], undefined, store)
 
     const onProgress = jest.fn()
     await client.uploadFile('small.db', memorySource(Uint8Array.from([1, 2, 3])), onProgress)
 
-    expect(calls).toHaveLength(1)
+    expect(calls.map(c => c.method)).toEqual(['PUT', 'GET', 'GET'])
     expect(onProgress).toHaveBeenLastCalledWith(3, 3)
     expect(store.data.has('small.db')).toBe(false)
   })
 
+  it('uploads again when the file a finished session made is gone', async () => {
+    const store = memorySessionStore()
+    store.data.set('f', session('https://www.googleapis.com/upload/s/done', [1, 2, 3]))
+    const { client, calls } = makeClient([
+      { status: 200, json: { id: 'removed-since' } },
+      { json: { files: [] } }, // no such file any more
+      { json: { files: [] } },
+      { headers: { Location: 'https://www.googleapis.com/upload/s/again' } },
+      { status: 200, json: { id: 'new-id' } },
+    ], undefined, store)
+
+    await client.uploadFile('f', memorySource(Uint8Array.from([1, 2, 3])))
+    expect(calls.at(-1)).toMatchObject({ method: 'PUT', url: 'https://www.googleapis.com/upload/s/again' })
+  })
+
+  it('never resumes a session of another account', async () => {
+    const store = memorySessionStore()
+    store.data.set('f', session('https://www.googleapis.com/upload/s/of-acc', [1, 2, 3]))
+    const { client, calls } = makeClient([
+      { json: { files: [] } },
+      { headers: { Location: 'https://www.googleapis.com/upload/s/of-bob' } },
+      { status: 200, json: { id: 'new-id' } },
+    ], undefined, store, 'bob')
+
+    await client.uploadFile('f', memorySource(Uint8Array.from([1, 2, 3])))
+    for (const call of calls) expect(call.url).not.toContain('of-acc')
+  })
+
+  it('removing the file forgets its unfinished upload', async () => {
+    const store = memorySessionStore()
+    store.data.set('f', session('https://www.googleapis.com/upload/s/x', [1]))
+    await makeClient([{ json: { files: [] } }], undefined, store).client.removeItem('f')
+    expect(store.data.size).toBe(0)
+  })
+
+  it('gives up on an upload that stops advancing', async () => {
+    const { client, calls } = makeClient([
+      { json: { files: [] } },
+      { headers: { Location: 'https://www.googleapis.com/upload/s/stuck' } },
+      { status: 308, headers: { Range: 'bytes=0-1' } },
+    ], 2)
+    await expect(client.uploadFile('f', memorySource(new Uint8Array(6))))
+      .rejects.toMatchObject({ serverErrorCode: 'UPLOAD_STALLED' })
+    expect(calls.length).toBeLessThan(10)
+  })
+
   it('ignores a persisted session for a file that has since changed size', async () => {
     const store = memorySessionStore()
-    store.data.set('changed.db', { sessionUrl: 'https://www.googleapis.com/upload/s/old-size', size: 5 })
+    store.data.set('changed.db', session('https://www.googleapis.com/upload/s/old-size', [1, 2, 3, 4, 5]))
 
     const { client, calls } = makeClient([
       { json: { files: [] } }, // findFileId
@@ -264,9 +325,23 @@ describe('uploadFile session persistence', () => {
     expect(store.data.has('changed.db')).toBe(false)
   })
 
+  it('starts over when the file was edited in place, keeping its size', async () => {
+    const store = memorySessionStore()
+    store.data.set('db', session('https://www.googleapis.com/upload/s/old-content', [1, 2, 3]))
+
+    const { client, calls } = makeClient([
+      { json: { files: [] } },
+      { headers: { Location: 'https://www.googleapis.com/upload/s/new-content' } },
+      { status: 200, json: { id: 'new-id' } },
+    ], undefined, store)
+
+    await client.uploadFile('db', memorySource(Uint8Array.from([1, 9, 3])))
+    for (const call of calls) expect(call.url).not.toContain('old-content')
+  })
+
   it('discards a persisted session Drive no longer recognises, and starts fresh transparently', async () => {
     const store = memorySessionStore()
-    store.data.set('expired.db', { sessionUrl: 'https://www.googleapis.com/upload/s/expired', size: 3 })
+    store.data.set('expired.db', session('https://www.googleapis.com/upload/s/expired', [1, 2, 3]))
 
     const { client, calls } = makeClient([
       { status: 404 }, // offset query against the expired session
@@ -318,6 +393,7 @@ describe('downloadFile', () => {
       { json: { size: '7' } }, // fileSize
       { arrayBuffer: Uint8Array.from([0, 1, 2, 3]).buffer }, // bytes 0-3
       { arrayBuffer: Uint8Array.from([4, 5, 6]).buffer }, // bytes 4-6
+      { json: { size: '7' } }, // unchanged since
     ], 4)
 
     const { sink, bytes } = memorySink()
@@ -332,12 +408,77 @@ describe('downloadFile', () => {
     expect(onProgress).toHaveBeenLastCalledWith(7, 7)
   })
 
+  it('starts over when the file is replaced between chunks', async () => {
+    const { client } = makeClient([
+      { json: { files: [{ id: 'id-1', name: 'big.db' }] } },
+      { json: { size: '4', md5Checksum: 'old' } },
+      { arrayBuffer: Uint8Array.from([1, 1]).buffer },
+      { arrayBuffer: Uint8Array.from([2, 2]).buffer }, // already the new version
+      { json: { size: '4', md5Checksum: 'new' } },
+      { arrayBuffer: Uint8Array.from([2, 2]).buffer },
+      { arrayBuffer: Uint8Array.from([2, 2]).buffer },
+      { json: { size: '4', md5Checksum: 'new' } },
+    ], 2)
+
+    let file: number[] = []
+    const sink: DriveChunkSink = {
+      write: (bytes, isFirstChunk) => {
+        file = isFirstChunk ? [...bytes] : [...file, ...bytes]
+        return Promise.resolve()
+      },
+    }
+    await expect(client.downloadFile('big.db', sink)).resolves.toBe(true)
+    expect(file).toEqual([2, 2, 2, 2])
+  })
+
+  it('notices a small file replaced between the size check and the download', async () => {
+    const { client } = makeClient([
+      { json: { files: [{ id: 'id-1', name: 'f' }] } },
+      { json: { size: '2' } },
+      { arrayBuffer: Uint8Array.from([7, 7]).buffer, headers: { 'Content-Range': 'bytes 0-1/4' } },
+      { json: { size: '4' } },
+      { arrayBuffer: Uint8Array.from([7, 7, 7, 7]).buffer, headers: { 'Content-Range': 'bytes 0-3/4' } },
+    ])
+    let file: number[] = []
+    await client.downloadFile('f', {
+      write: (bytes, isFirstChunk) => {
+        file = isFirstChunk ? [...bytes] : [...file, ...bytes]
+        return Promise.resolve()
+      },
+    })
+    expect(file).toEqual([7, 7, 7, 7])
+  })
+
+  it('tries a dropped range again', async () => {
+    const { client } = makeClient([
+      { json: { files: [{ id: 'id-1', name: 'f' }] } },
+      { json: { size: '2' } },
+      { networkError: true },
+      { arrayBuffer: Uint8Array.from([1, 2]).buffer },
+    ])
+    const { sink, bytes } = memorySink()
+    await expect(client.downloadFile('f', sink)).resolves.toBe(true)
+    expect(bytes()).toEqual(Uint8Array.from([1, 2]))
+  })
+
+  it('refuses a body that ignored the requested range', async () => {
+    const whole = Uint8Array.from([1, 2, 3, 4, 5])
+    const { client } = makeClient([
+      { json: { files: [{ id: 'id-1', name: 'f' }] } },
+      { json: { size: '5' } },
+      { arrayBuffer: whole.slice(0, 2).buffer },
+      { arrayBuffer: whole.buffer },
+    ], 2)
+    await expect(client.downloadFile('f', memorySink().sink)).rejects.toMatchObject({ code: ErrorCode.UNKNOWN })
+  })
+
   it('marks the first written chunk so the sink can distinguish create from append', async () => {
     const { client } = makeClient([
       { json: { files: [{ id: 'id-1', name: 'big.db' }] } },
       { json: { size: '6' } },
       { arrayBuffer: Uint8Array.from([1, 2, 3]).buffer },
       { arrayBuffer: Uint8Array.from([4, 5, 6]).buffer },
+      { json: { size: '6' } },
     ], 3)
 
     const calls: boolean[] = []

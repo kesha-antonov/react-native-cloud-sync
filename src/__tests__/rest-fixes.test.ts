@@ -34,7 +34,7 @@ function makeDrive(replies: Reply[], options: { chunkBytes?: number; onDuplicate
       ok: status >= 200 && status < 300,
       status,
       json: () => Promise.resolve(reply.json ?? {}),
-      text: () => Promise.resolve(reply.text ?? ''),
+      text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
       arrayBuffer: () => Promise.resolve(reply.arrayBuffer ?? new ArrayBuffer(0)),
       headers: new Headers(reply.headers ?? {}),
     } as unknown as Response)
@@ -222,12 +222,12 @@ describe('CloudKit asset download URL', () => {
     const fetchImpl = (() => Promise.resolve({
       ok: true,
       status: 200,
-      json: () => Promise.resolve({
+      text: () => Promise.resolve(JSON.stringify({
         records: [{
           recordName: 'r',
           fields: { file: { value: { downloadURL: 'https://cvws.example/B/abc/${f}?o=1' } } },
         }],
-      }),
+      })),
       headers: new Headers(),
     } as unknown as Response)) as unknown as typeof fetch
 
@@ -279,6 +279,7 @@ describe('Drive provider change polling', () => {
         ok: true,
         status: 200,
         json: () => Promise.resolve(reply.json ?? {}),
+        text: () => Promise.resolve(JSON.stringify(reply.json ?? {})),
         headers: new Headers(),
       } as unknown as Response)
     }) as unknown as typeof fetch
@@ -387,7 +388,9 @@ describe('CloudKit follow-ups', () => {
     const fetchImpl = ((_url: string, init: RequestInit) => {
       bodies.push(JSON.parse(init.body as string))
       return Promise.resolve({
-        ok: true, status: 200, json: () => Promise.resolve(json), headers: new Headers(),
+        ok: true, status: 200,
+        text: () => Promise.resolve(JSON.stringify(json)), json: () => Promise.resolve(json),
+        headers: new Headers(),
       } as unknown as Response)
     }) as unknown as typeof fetch
     const client = new CloudKitRestClient({

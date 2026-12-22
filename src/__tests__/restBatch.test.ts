@@ -83,10 +83,12 @@ describe('CloudKit batch reads', () => {
   })
 
   it('splits an oversized batch into several requests', async () => {
-    const { client, calls } = makeCloudKit([{ json: { records: [] } }])
     const keys = Array.from({ length: 450 }, (_, i) => `k${i}`)
+    const { client, calls } = makeCloudKit([0, 200, 400].map(from => ({
+      json: { records: keys.slice(from, from + 200).map(k => record(k, k)) },
+    })))
 
-    await client.getRecords(keys)
+    await expect(client.getRecords(keys)).resolves.toEqual(keys)
 
     // 200 per request, so 450 keys is three.
     expect(calls).toHaveLength(3)
@@ -216,7 +218,7 @@ function makeDrive(replies: Reply[]) {
       ok: status >= 200 && status < 300,
       status,
       json: () => Promise.resolve(reply.json ?? {}),
-      text: () => Promise.resolve(reply.text ?? ''),
+      text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
       headers: new Headers(reply.headers ?? {}),
     } as unknown as Response)
   }) as unknown as typeof fetch

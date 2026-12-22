@@ -4,6 +4,7 @@ import { getNativeModule, hasNativeModule, requireNativeModule } from '../intern
 import { CloudSyncError, ErrorCode, normalizeError, unsupportedPlatform } from '../errors'
 import { ENCRYPTED_RECORD_PREFIX } from '../internal/cloudKitRest'
 import { toAccountStatus } from '../internal/enums'
+import { getNativeRecords, throwIfFailed } from '../internal/nativeBatch'
 import type { AccountStatus, CloudProvider } from '../types'
 
 const NAME = 'cloudKitEncrypted' as const
@@ -38,6 +39,11 @@ function toRecordName(key: string): string {
       { provider: NAME }
     )
   return recordName
+}
+
+/** The key a record name stands for. */
+function toKey(recordName: string): string {
+  return recordName.slice(ENCRYPTED_RECORD_PREFIX.length)
 }
 
 function isNative(): boolean {
@@ -161,7 +167,29 @@ export const cloudKitEncrypted: CloudProvider = {
       // not listed as though it were.
       return names
         .filter(n => n.startsWith(ENCRYPTED_RECORD_PREFIX))
-        .map(n => n.slice(ENCRYPTED_RECORD_PREFIX.length))
+        .map(toKey)
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  /** Which iCloud user is signed in. */
+  getAccountId: async () => {
+    if (!isNative()) return null
+    try {
+      return await requireNativeModule().ckGetUserId()
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  /** The value with the time the server last changed it. */
+  getItemWithMeta: async (key: string) => {
+    assertNative()
+    try {
+      return (await getNativeRecords(RECORD_TYPE, [toRecordName(key)], true, NAME, toKey))[0]
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -171,10 +199,18 @@ export const cloudKitEncrypted: CloudProvider = {
   multiGet: async (keys: string[]) => {
     assertNative()
     try {
-      const out: (string | null)[] = []
-      for (const key of keys)
-        out.push(await requireNativeModule().ckGetRecord(RECORD_TYPE, toRecordName(key), null, true))
-      return out
+      return (await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey))
+        .map(r => r?.value ?? null)
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  multiGetWithMeta: async (keys: string[]) => {
+    assertNative()
+    try {
+      return await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey)
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -184,8 +220,14 @@ export const cloudKitEncrypted: CloudProvider = {
   multiSet: async (entries: [string, string][]) => {
     assertNative()
     try {
-      for (const [key, value] of entries)
-        await requireNativeModule().ckSaveRecord(RECORD_TYPE, toRecordName(key), value, null, true)
+      if (entries.length === 0) return
+      throwIfFailed(await requireNativeModule().ckSaveRecords(
+        RECORD_TYPE,
+        entries.map(([key]) => toRecordName(key)),
+        entries.map(([, value]) => value),
+        null,
+        true
+      ), NAME, toKey)
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -195,7 +237,8 @@ export const cloudKitEncrypted: CloudProvider = {
   multiRemove: async (keys: string[]) => {
     assertNative()
     try {
-      for (const key of keys) await requireNativeModule().ckDeleteRecord(toRecordName(key), null)
+      if (keys.length === 0) return
+      throwIfFailed(await requireNativeModule().ckDeleteRecords(keys.map(toRecordName), null), NAME, toKey)
     }
     catch (e) {
       throw normalizeError(e, NAME)

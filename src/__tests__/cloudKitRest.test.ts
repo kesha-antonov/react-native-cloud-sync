@@ -247,37 +247,16 @@ describe('saveRecord', () => {
     expect((calls[0].body as { atomic: boolean }).atomic).toBe(true)
   })
 
-  it('falls back to forceUpdate when the record already exists', async () => {
-    const { client, calls } = makeClient([
-      { json: { records: [{ recordName: 'k', serverErrorCode: 'EXISTS' }] } },
-      { json: { records: [{ recordName: 'k' }] } },
-    ])
+  it('creates or replaces in a single request', async () => {
+    const { client, calls } = makeClient([{ json: { records: [{ recordName: 'k' }] } }])
     await client.saveRecord('k', 'v')
 
-    expect(calls).toHaveLength(2)
-    const ops = (calls[1].body as { operations: { operationType: string }[] }).operations
+    expect(calls).toHaveLength(1)
+    const ops = (calls[0].body as { operations: { operationType: string }[] }).operations
     expect(ops[0].operationType).toBe('forceUpdate')
   })
 
-  it('falls through to forceUpdate on a top-level ATOMIC_ERROR', async () => {
-    // With atomic: true, CloudKit reports a failed operation at the top level
-    // rather than per record, so an already-exists create arrives as a throw.
-    const { client, calls } = makeClient([
-      { json: { serverErrorCode: 'ATOMIC_ERROR', reason: 'record exists' } },
-      { json: { records: [{ recordName: 'k' }] } },
-    ])
-    await client.saveRecord('k', 'v')
-
-    expect(calls).toHaveLength(2)
-    const ops = (calls[1].body as { operations: { operationType: string }[] }).operations
-    expect(ops[0].operationType).toBe('forceUpdate')
-  })
-
-  it('does NOT force-update after a failure it could not classify', async () => {
-    // Regression guard. Swallowing an unclassified create failure and
-    // force-updating anyway would overwrite whatever is on the server on the
-    // strength of an error nobody read - the exact class of bug this package
-    // exists to prevent.
+  it('does not repeat a write after a failure it could not classify', async () => {
     const { client, calls } = makeClient([
       { json: { serverErrorCode: 'SOMETHING_UNEXPECTED', reason: 'who knows' } },
     ])
@@ -290,7 +269,7 @@ describe('saveRecord', () => {
     expect(calls).toHaveLength(1)
   })
 
-  it('does NOT force-update after a quota failure', async () => {
+  it('does not repeat a write after a quota failure', async () => {
     const { client, calls } = makeClient([{ json: { serverErrorCode: 'QUOTA_EXCEEDED' } }])
 
     await expect(client.saveRecord('k', 'v')).rejects.toMatchObject({
@@ -412,24 +391,6 @@ describe('uploadAsset', () => {
       .operations[0].record
     expect(record.fields.image).toEqual({ value: descriptor })
     expect(record.fields.image__size).toEqual({ value: 3 })
-  })
-
-  it('falls back to forceUpdate when the record already has this asset', async () => {
-    const { xhrImpl } = makeXhr({ json: { singleFile: descriptor } })
-    const { client, calls } = makeClient(
-      [
-        { json: { tokens: [{ url: 'https://upload.example/asset' }] } },
-        { json: { records: [{ recordName: 'avatar', serverErrorCode: 'EXISTS' }] } },
-        { json: { records: [{ recordName: 'avatar' }] } },
-      ],
-      { xhrImpl }
-    )
-
-    await client.uploadAsset('avatar', 'image', Uint8Array.from([1, 2, 3]))
-
-    expect(calls).toHaveLength(3)
-    const ops = (calls[2].body as { operations: { operationType: string }[] }).operations
-    expect(ops[0].operationType).toBe('forceUpdate')
   })
 
   it('rejects an oversized asset locally, without requesting an upload URL', async () => {

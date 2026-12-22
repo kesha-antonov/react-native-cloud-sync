@@ -71,6 +71,7 @@ describe('googleDriveFiles', () => {
         status,
         headers: new Headers(r.headers ?? {}),
         json: () => Promise.resolve(r.json ?? {}),
+        text: () => Promise.resolve(JSON.stringify(r.json ?? {})),
         arrayBuffer: () => Promise.resolve(r.arrayBuffer ?? new ArrayBuffer(0)),
       } as unknown as Response)
     }) as unknown as typeof fetch
@@ -103,6 +104,7 @@ describe('googleDriveFiles', () => {
       { json: { size: '7' } },
       { arrayBuffer: Uint8Array.from([10, 20, 30, 40]).buffer },
       { arrayBuffer: Uint8Array.from([50, 60, 70]).buffer },
+      { json: { size: '7' } }, // unchanged since
     ])
 
     const path = await googleDriveFiles.fetch({ name: 'backup.db', destinationUri: '/tmp/restored.db' })

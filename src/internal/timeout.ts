@@ -11,13 +11,22 @@ import { cancelled, timedOut } from '../errors'
  *
  * The underlying work is *not* cancelled - a promise cannot be. This only stops
  * the caller waiting on it, which is why the timeout error is classified as
- * retryable rather than as a failure.
+ * retryable rather than as a failure. Pass `onTimeout` to stop work that can be
+ * stopped, such as aborting a `fetch`.
  */
-export function withTimeout<T>(promise: Promise<T>, ms: number, provider?: string): Promise<T> {
+export function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  provider?: string,
+  onTimeout?: () => void
+): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return promise
 
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(timedOut(ms, provider)), ms)
+    const timer = setTimeout(() => {
+      reject(timedOut(ms, provider))
+      onTimeout?.()
+    }, ms)
 
     promise.then(
       (value) => {
@@ -30,6 +39,25 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, provider?: strin
       }
     )
   })
+}
+
+/**
+ * Runs a request that gives up after `ms` and is aborted when it does.
+ *
+ * `send` covers the whole exchange, reading the body included: a server that
+ * answers with headers and then stalls used to hang the caller for good.
+ *
+ * Aborting matters for writes. A request the caller has stopped waiting for can
+ * still reach the server minutes later and land on top of a newer value.
+ */
+export function abortableRequest<T>(
+  send: (init: { signal?: AbortSignal }) => Promise<T>,
+  ms: number,
+  provider?: string
+): Promise<T> {
+  if (typeof AbortController === 'undefined') return withTimeout(send({}), ms, provider)
+  const controller = new AbortController()
+  return withTimeout(send({ signal: controller.signal }), ms, provider, () => controller.abort())
 }
 
 /**

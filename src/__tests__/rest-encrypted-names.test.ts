@@ -49,8 +49,8 @@ describe('cloudKitEncrypted record names', () => {
     await expect(cloudKit.getAllKeys()).resolves.toEqual(['k'])
   })
 
-  it('native multiGetWithMeta returns values without timestamps, in input order', async () => {
-    harness.module.ckGetRecord.mockResolvedValueOnce('A').mockResolvedValueOnce(null)
-    await expect(cloudKit.multiGetWithMeta!(['a', 'b'])).resolves.toEqual([{ value: 'A' }, null])
+  it('native multiGetWithMeta returns values in input order', async () => {
+    harness.module.ckGetRecords.mockResolvedValueOnce([{ key: 'b' }, { key: 'a', value: 'A', modifiedAt: 5 }])
+    await expect(cloudKit.multiGetWithMeta!(['a', 'b'])).resolves.toEqual([{ value: 'A', modifiedAt: 5 }, null])
   })
 })

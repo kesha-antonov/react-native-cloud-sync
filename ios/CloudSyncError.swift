@@ -108,7 +108,8 @@ enum CloudSyncError: Error {
                 message: "This iCloud account is restricted from using CloudKit.",
                 info: info
             )
-        case .networkUnavailable, .networkFailure, .serviceUnavailable:
+        // A lost response is a connection that dropped after the request was sent.
+        case .networkUnavailable, .networkFailure, .serviceUnavailable, .serverResponseLost:
             return .coded(
                 code: CloudSyncErrorCode.networkUnavailable,
                 message: "Could not reach iCloud: \(error.localizedDescription)",

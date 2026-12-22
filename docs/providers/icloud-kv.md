@@ -93,6 +93,7 @@ Maps to `NSUbiquitousKeyValueStore.synchronize()`. It flushes pending changes to
 Limits are checked locally instead of letting the OS drop the write silently:
 
 - a value above 1 MB rejects with `ERR_PAYLOAD_TOO_LARGE`, carrying `limitBytes` and `actualBytes`
+- an empty key, or one above 64 UTF-8 bytes, rejects with `ERR_INVALID_KEY`
 - a write that would push the store past 1 MB total rejects with `ERR_QUOTA_EXCEEDED` (keys count toward the total, as Apple counts them)
 
 When you hit a limit, move that key to `cloudKit` or `googleDrive`, or let the [facade](../store.md) route it.

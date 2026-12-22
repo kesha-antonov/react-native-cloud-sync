@@ -18,6 +18,8 @@ import type {
   RemoteChangeNativeEvent,
 } from '../specs/NativeRNCloudSync'
 import { toAccountStatus, toChangeReason } from '../internal/enums'
+import { throwIfFailed } from '../internal/nativeBatch'
+import { hasOwn } from '../internal/records'
 
 const NAME = 'icloudKV' as const
 
@@ -114,6 +116,40 @@ export const icloudKV: CloudProvider = {
     assertPlatform()
     try {
       await requireNativeModule().kvRemoveItem(key)
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  /** The store is a local dictionary, so a batch is one bridge call instead of one per key. */
+  multiGet: async (keys: string[]) => {
+    assertPlatform()
+    try {
+      const items = await requireNativeModule().kvGetItems(keys)
+      return keys.map(key => hasOwn(items, key) ? items[key] : null)
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  multiSet: async (entries: [string, string][]) => {
+    assertPlatform()
+    try {
+      throwIfFailed(await requireNativeModule().kvSetItems(
+        entries.map(([key]) => key), entries.map(([, value]) => value)
+      ), NAME)
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
+  multiRemove: async (keys: string[]) => {
+    assertPlatform()
+    try {
+      await requireNativeModule().kvRemoveItems(keys)
     }
     catch (e) {
       throw normalizeError(e, NAME)

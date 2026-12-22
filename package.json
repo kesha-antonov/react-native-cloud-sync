@@ -205,7 +205,9 @@
   },
   "resolutions": {
     "babel-jest": "^30.5.2",
-    "glob": "^14.0.3",
-    "minimatch": "^11.0.4"
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8",
+    "plist": "^5.0.1",
+    "tar": "^8.0.2"
   }
 }

@@ -21,8 +21,13 @@ try {
   e.actualBytes    // on ERR_PAYLOAD_TOO_LARGE
   e.serverErrorCode // the backend's own code, when there was one
   e.provider       // which provider raised it
+  e.failures       // on a batch: [{ key, error }] for each key that failed
 }
 ```
+
+### Batches
+
+When some keys of a `multiSet` or `multiRemove` fail, the others still go through. The error takes its code from the first failure and lists all of them in `failures`. Without `failures`, the whole batch failed for one reason, for example no network.
 
 ## Codes
 
@@ -41,7 +46,7 @@ Codes map CloudKit's errors ([framework][ck], [Web Services][ckerrors]) and Driv
 | `ERR_PAYLOAD_TOO_LARGE` | Above the store's limit | Use a bigger provider |
 | `ERR_INVALID_KEY` | Key cannot round-trip through the configured providers, an invalid CloudKit identifier (name, zone, record type, field), or a record of another type under the requested name | Fix the key, or `sanitizeKey` it |
 | `ERR_TIMEOUT` | Ran longer than the configured timeout | Retry; it may still be in flight |
-| `ERR_CONFLICT` | Google Drive holds several files for one key and `onDuplicateName` is `'error'` | Remove the extra files, or use the default `'newest'` |
+| `ERR_CONFLICT` | Google Drive holds several files for one key and `onDuplicateName` is `'error'`; or a file kept changing while it was downloaded | Remove the extra files, or use the default `'newest'`; try the download again |
 | `ERR_CONTAINER_MISCONFIGURED` | Entitlement, container, token or CloudKit permission (`ACCESS_DENIED`) problem | Fix the build or the Console |
 | `ERR_UNSUPPORTED_PLATFORM` | Provider unavailable here | Branch on `isAvailable()` |
 | `ERR_CANCELLED` | Cancelled by the caller | Nothing - they asked for it |

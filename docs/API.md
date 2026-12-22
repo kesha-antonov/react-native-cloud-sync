@@ -180,6 +180,7 @@ interface CloudKitRestConfig {
   apiToken: string                        // a Client token, never server-to-server
   environment: 'development' | 'production'
   getAuthToken: () => Promise<string | null> | string | null
+  onAuthTokenChanged?: (token: string) => Promise<void> | void   // save it: each token works once
   onAuthExpired?: () => Promise<void> | void
   fetchImpl?: typeof fetch                // overridable for tests
 }
@@ -208,6 +209,9 @@ interface GoogleDriveSessionStore {
 interface GoogleDriveUploadSession {
   sessionUrl: string
   size: number                            // the source size the session was started against
+  hashedBytes: number                     // how much of the source `hash` covers
+  hash: number                            // checksum of that part, compared before resuming
+  accountId?: string                      // whose Drive it uploads to; not resumed for another account
 }
 ```
 
@@ -324,10 +328,10 @@ interface CloudStore {
 
 ### Batch operations
 
-- `multiGet`/`multiSet`/`multiRemove` batch **per provider** where the backend can: 200 keys are one CloudKit request. Drive has no batch endpoint, so it loops.
+- `multiGet`/`multiSet`/`multiRemove` batch **per provider** where the backend can: 200 keys are one CloudKit request. Drive has no batch endpoint for content, so it sends one request per value, a few at a time, after one listing per 50 keys. Keys that fail are listed in the error's `failures`; the others go through.
 - With `resolve` set, `multiGet`, `getAllItems` and `useCloudItems` resolve each key as `getItem` does, with server timestamps and read repair. Timestamps come from the provider's `multiGetWithMeta`, else one `getItemWithMeta` per key, else plain `multiGet`. A resolver with `usesModifiedAt: false` skips them (one request per provider). Built-in resolvers set the flag; a custom resolver that leaves it undefined is assumed to read `modifiedAt`.
 - `multiGet` results are positional; a missing key is `[key, null]`, not omitted.
-- `clear()` enumerates with `getAllKeys()` first, so it can't miss a key.
+- `clear()` enumerates with `getAllKeys()` first, so it can't miss a key, and rejects if a provider could not list.
 - `getAllItems()` is `getAllKeys()` plus `multiGet()` as one object, for debug screens and exports.
 
 ### Migration
@@ -378,7 +382,7 @@ The queue is bounded by `outboxMaxEntries`, `outboxMaxAttempts` and `outboxMaxAg
 
 ```ts
 interface AutoFlushConfig {
-  onForeground?: boolean                  // default true
+  onForeground?: boolean                  // default true, also flushes once after start
   intervalMs?: number                     // default 60000, 0 to disable
 }
 ```
@@ -429,7 +433,7 @@ The REST clients have separate defaults: 30s for CloudKit, 60s for Drive (one re
 
 `onRemoteChange`/`onAccountChange` merge every configured provider's events, so you subscribe once.
 
-On `identityChanged: true` the store drops memoised availability, calls every provider's `clearCaches()` and **abandons the outbox**: queued entries carry no account identity and would write the old user's data into the new account.
+On `identityChanged: true` the store drops memoised availability, calls every provider's `clearCaches()` and **abandons the outbox**, so the old user's data is not written into the new account. Entries also remember their account where the provider has `getAccountId`, which catches a switch made while the app was closed.
 
 `dispose()` releases provider subscriptions and stops auto-flush.
 
@@ -505,7 +509,7 @@ import { ErrorCode } from 'react-native-cloud-sync'
 ErrorCode.QUOTA_EXCEEDED   // 'ERR_QUOTA_EXCEEDED'
 ```
 
-`CloudSyncErrorInfo` is the constructor's optional detail bag (`retryAfterMs`, `limitBytes`, `actualBytes`, `serverValue`, `provider`, `serverErrorCode`, `cause`), for building a `CloudSyncError` in a custom provider.
+`CloudSyncErrorInfo` is the constructor's optional detail bag (`retryAfterMs`, `limitBytes`, `actualBytes`, `serverValue`, `provider`, `serverErrorCode`, `failures`, `cause`), for building a `CloudSyncError` in a custom provider.
 
 Full code table: [Error handling](errors.md#codes).
 
@@ -537,7 +541,7 @@ type WriteMode = 'failover' | 'mirror'
 interface RemoteChangeEvent { keys: string[], reason: ChangeReason, provider: ProviderName }
 interface AccountChangeEvent { status: AccountStatus, identityChanged: boolean, provider: ProviderName }
 interface AssetProgressEvent { recordName: string, fieldName: string, bytesTransferred: number, bytesTotal: number }
-interface OutboxEntry { key: string, value: string | null, provider: ProviderName, attempts: number, nextAttemptAt: number, enqueuedAt: number, lastErrorCode?: string }
+interface OutboxEntry { key: string, value: string | null, provider: ProviderName, attempts: number, nextAttemptAt: number, enqueuedAt: number, lastErrorCode?: string, accountId?: string }
 
 interface ItemWithMeta { value: string, modifiedAt?: number }
 interface QuotaInfo { usedBytes?: number, totalBytes?: number, provider: ProviderName }
@@ -579,6 +583,7 @@ interface CloudProvider {
   multiGetWithMeta?: (keys: string[]) => Promise<(ItemWithMeta | null)[]>
   multiSet?: (entries: [string, string][]) => Promise<void>
   multiRemove?: (keys: string[]) => Promise<void>
+  getAccountId?: () => Promise<string | null>
   getQuota?: () => Promise<QuotaInfo | null>
   clearCaches?: () => void
   onRemoteChange?: (l: (e: RemoteChangeEvent) => void) => Unsubscribe
@@ -587,8 +592,9 @@ interface CloudProvider {
 ```
 
 - Every optional method has a fallback; a minimal provider implements the six required ones.
-- Implement `multiGet`/`multiSet`/`multiRemove` only if your backend really batches.
-- `multiGetWithMeta` serves a resolving `multiGet` whose resolver reads `modifiedAt`. `cloudKit` implements it (timestamps over REST only; the native bridge returns values without `modifiedAt`), and so does `googleDrive` (one listing per 50 keys plus one download per key).
+- Implement `multiGet`/`multiSet`/`multiRemove` only if your backend really batches. When some keys fail, reject with a `CloudSyncError` whose `failures` lists them, and the store treats the rest as done.
+- `getAccountId` returns a stable opaque id of the signed-in account, or null when unknown. The outbox uses it to drop writes made under another account.
+- `multiGetWithMeta` serves a resolving `multiGet` whose resolver reads `modifiedAt`. `cloudKit` and `cloudKitEncrypted` implement it, and so does `googleDrive` (one listing per 50 keys plus one download per key).
 - `clearCaches` is called on an identity change: anything memoised belongs to the previous account.
 
 ## React hooks

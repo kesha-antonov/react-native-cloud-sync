@@ -202,6 +202,7 @@ describe('migrate', () => {
     const dst = createMemoryProvider({ name: 'googleDrive' })
     // A raw rejection, the kind `normalizeError` has to attribute itself.
     dst.setItem = () => Promise.reject(new Error('socket closed'))
+    dst.multiSet = () => Promise.reject(new Error('socket closed'))
     const store = withProviders([src, dst])
 
     const result = await store.migrate({ from: 'memory', to: 'googleDrive' })

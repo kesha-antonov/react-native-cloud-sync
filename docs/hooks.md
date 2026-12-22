@@ -73,7 +73,7 @@ function NotesList ({ noteIds }: { noteIds: string[] }) {
 |---|---|
 | `values` | Parsed value per key. A key mapped to `null` was fetched and doesn't exist; a key absent hasn't been fetched yet |
 | `loading` | True only during the initial fetch of `keys`, and during `refresh()` |
-| `error` | Last read or write failure; cleared by the next success |
+| `error` | Last read or write failure; cleared by the next success. A value that `parse` rejects ends up here, and the other keys still load |
 | `setValue` | `(key, next) => Promise<void>` - writes through, updating local state first |
 | `remove` | `(key) => Promise<void>` |
 | `refresh` | Re-fetches every key currently tracked |

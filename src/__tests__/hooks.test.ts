@@ -328,10 +328,8 @@ describe('useCloudItems', () => {
     mem.setFault('getItem', { code: ErrorCode.NETWORK_UNAVAILABLE })
     await act(() => result.current.refresh())
 
-    // The store's no-resolver multiGet swallows the per-provider error and
-    // reports "nothing reachable" rather than propagating the injected code -
-    // unlike the single-key path (see the `useCloudItem` equivalent above).
-    expect(result.current.error).toMatchObject({ code: ErrorCode.NOT_SIGNED_IN })
+    // The provider's own error, as on the single-key path.
+    expect(result.current.error).toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
     // The stale value survives the failed refresh, same contract as useCloudItem.
     expect(result.current.values.a).toBe('1')
   })

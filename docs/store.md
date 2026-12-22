@@ -180,7 +180,7 @@ const { drained, remaining, dropped } = await store.flushOutbox()
 
 ### Draining it automatically
 
-`autoFlush` calls `flushOutbox()` on foreground and on a timer:
+`autoFlush` calls `flushOutbox()` shortly after the store is created, on foreground and on a timer:
 
 ```ts
 createCloudStore({
@@ -199,7 +199,7 @@ The queue is bounded three ways, since every enqueue rewrites the whole blob:
 | Option | Default | Meaning |
 |---|---|---|
 | `outboxMaxEntries` | 1000 | Oldest is evicted when full |
-| `outboxMaxAttempts` | 12 | About 23.5 minutes of backoff at minimum |
+| `outboxMaxAttempts` | 12 | About 23.5 minutes of backoff at minimum. Attempts that never reached the server (offline) do not count |
 | `outboxMaxAgeMs` | 7 days | Time matters independently of attempts |
 
 After the n-th failure the next retry waits 2^n seconds, capped at five minutes (or the server's `Retry-After`, clamped to 0 to 1 hour). That is a minimum: retries only run when a flush does, so wall-clock time is usually longer, bounded by `outboxMaxAgeMs`.
@@ -246,6 +246,8 @@ const store = createCloudStore({
 
 **Both methods must be synchronous**: the outbox runs on the write path with nowhere to await. MMKV puts a queued write on disk before `setItem` returns.
 
+A removal also waits for a provider that is signed out at the time, so the key doesn't come back when it signs in again. The same goes for the old copy of a value that no longer fits a provider. This needs the outbox and applies only to providers this device has used. `icloudKV` can't name its account, so its removals are kept in memory only and are lost on restart. Until a queued removal is sent, reads and listings treat that copy as gone.
+
 `cloudKitEncrypted` writes are queued in memory only, never in `outboxStorage`, because the value is plaintext until native code encrypts it. They are lost on restart but listed by `pendingWrites()`. Entries an older version persisted are moved to memory and removed from storage on startup.
 
 ### Ordering
@@ -273,11 +275,13 @@ const all = await store.getAllItems()                   // { a: '1', b: '2' }
 const { removed } = await store.clear()
 ```
 
-These batch **per provider** where the backend supports it. CloudKit's `/records/lookup` and `/records/modify` take arrays, so 200 keys are one request. Drive has no batch endpoint, so the store loops.
+These batch **per provider** where the backend supports it. CloudKit's `/records/lookup` and `/records/modify` take arrays, so 200 keys are one request; natively it is one CloudKit operation. `icloudKV` takes the whole batch in one bridge call. Drive has no batch endpoint for content, so each value is its own request, a few at a time, but the file lookups before them are shared: one listing per 50 keys.
+
+A write or delete that fails for some keys goes through for the rest. Retryable failures are queued per key; when the call rejects, the error lists the keys in [`failures`](errors.md#batches).
 
 `multiGet` results are positional; a missing key is `[key, null]`, not omitted.
 
-`clear()` enumerates with `getAllKeys()` first, so it can't miss a key the way a hardcoded list can.
+`clear()` enumerates with `getAllKeys()` first, so it can't miss a key the way a hardcoded list can. Writes still waiting in the outbox are cleared too. It rejects if a provider could not list its keys, instead of reporting a partial clear as done.
 
 ## Storage usage
 
@@ -331,7 +335,9 @@ On `identityChanged: true` the store:
 
 - drops memoised availability;
 - calls `clearCaches()` on every provider (Drive file ids, CloudKit reachability);
-- **abandons the outbox**, reporting each entry through `onDropped` with reason `accountChanged`. A queued write carries no account identity, so flushing it would write the previous user's data into the new account.
+- **abandons the outbox**, reporting each entry through `onDropped` with reason `accountChanged`, so the previous user's data is never written into the new account.
+
+A switch that happens while the app is not running is caught too: a queued write remembers the account it was made under where the provider can name it (`cloudKit` and `cloudKitEncrypted` natively, `googleDrive`), and a flush drops the ones made under another account. While the provider can't name the account, for example offline, the write is kept under the last one seen in `outboxStorage`.
 
 `store.dispose()` releases the subscriptions and stops auto-flush.
 

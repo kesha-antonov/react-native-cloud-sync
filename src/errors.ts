@@ -73,6 +73,12 @@ export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode]
 
 const ALL_CODES: readonly string[] = Object.values(ErrorCode)
 
+/** One key of a batch that did not go through. See {@link CloudSyncErrorInfo.failures}. */
+export interface BatchFailure {
+  key: string
+  error: CloudSyncError
+}
+
 export interface CloudSyncErrorInfo {
   /** Milliseconds to wait before retrying. Set on {@link ErrorCode.RATE_LIMITED}. */
   retryAfterMs?: number
@@ -90,6 +96,12 @@ export interface CloudSyncErrorInfo {
    * that this package classified as `ERR_UNKNOWN`.
    */
   serverErrorCode?: string
+  /**
+   * Set by a batch write or delete that partly succeeded: the keys that failed,
+   * each with its own error. Every key of the batch not listed here went
+   * through. Absent when the batch failed as a whole.
+   */
+  failures?: BatchFailure[]
   /** The underlying native or network error, when there was one. */
   cause?: unknown
 }
@@ -109,6 +121,7 @@ export class CloudSyncError extends Error implements CloudSyncErrorInfo {
   readonly serverValue?: string | null
   readonly provider?: string
   readonly serverErrorCode?: string
+  readonly failures?: BatchFailure[]
   readonly cause?: unknown
 
   constructor(code: ErrorCode, message: string, info: CloudSyncErrorInfo = {}) {
@@ -121,12 +134,37 @@ export class CloudSyncError extends Error implements CloudSyncErrorInfo {
     this.serverValue = info.serverValue
     this.provider = info.provider
     this.serverErrorCode = info.serverErrorCode
+    this.failures = info.failures
     this.cause = info.cause
 
     // Restore the prototype chain: TypeScript's ES5 downlevel of `extends Error`
     // otherwise leaves `instanceof CloudSyncError` false.
     Object.setPrototypeOf(this, CloudSyncError.prototype)
   }
+}
+
+/**
+ * The rejection for a batch in which some keys failed: the first failure, with
+ * the full list on {@link CloudSyncErrorInfo.failures}.
+ */
+export function batchError(failures: BatchFailure[]): CloudSyncError {
+  const first = failures[0].error
+  return new CloudSyncError(
+    first.code,
+    failures.length === 1
+      ? first.message
+      : `${first.message} (and ${failures.length - 1} more of this batch failed)`,
+    {
+      retryAfterMs: first.retryAfterMs,
+      limitBytes: first.limitBytes,
+      actualBytes: first.actualBytes,
+      serverValue: first.serverValue,
+      provider: first.provider,
+      serverErrorCode: first.serverErrorCode,
+      failures,
+      cause: first,
+    }
+  )
 }
 
 /** Narrowing guard that works on both real instances and bridged plain objects. */
@@ -191,6 +229,7 @@ export function normalizeError(e: unknown, provider?: string): CloudSyncError {
       serverValue: raw.serverValue ?? nested.serverValue,
       provider: raw.provider ?? nested.provider ?? provider,
       serverErrorCode: raw.serverErrorCode ?? nested.serverErrorCode,
+      failures: Array.isArray(raw.failures) ? raw.failures : undefined,
       cause: e,
     })
   }

@@ -30,7 +30,7 @@ function makeClient(replies: Reply[]) {
       ok: status >= 200 && status < 300,
       status,
       json: () => Promise.resolve(reply.json ?? {}),
-      text: () => Promise.resolve(reply.text ?? ''),
+      text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
       headers: new Headers(),
     } as unknown as Response)
   }) as unknown as typeof fetch
@@ -114,6 +114,7 @@ describe('an id that another device deleted', () => {
     const { client } = makeClient([
       found('id-1', 'k'),
       { text: 'value' },
+      found('id-1', 'k'), // the listing, a moment behind
       gone, // the DELETE against the stale id
     ])
 
@@ -186,7 +187,7 @@ describe('HTTP 403 reason classification', () => {
           ok: status >= 200 && status < 300,
           status,
           json: () => Promise.resolve(reply.json ?? {}),
-          text: () => Promise.resolve(reply.text ?? ''),
+          text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
           headers: new Headers(),
         } as unknown as Response)
       }
