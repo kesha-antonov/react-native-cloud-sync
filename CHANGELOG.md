@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-27
 
-Rebuild the native app after updating: the JavaScript calls new native methods.
+Many fixes for lost data and for devices that several people use, and much faster CloudKit. On an iPhone, 50 single CloudKit saves made at once take about 1 second. Sent one by one they took 36.
+
+Before you update:
+
+- Rebuild the native app: the JavaScript calls new native methods
+- CloudKit key-value records saved by earlier versions are no longer read, see the first breaking change. If your app needs them, see [how to bring them over](docs/troubleshooting.md#cloudkit-values-saved-by-an-earlier-version-are-not-found)
+- If you copied the Google Drive file adapter from the docs, copy [the new one](docs/providers/google-drive.md). The old one could empty a file in Google Drive on Android
+- Read the breaking changes below. Most concern which errors a call rejects with
 
 ### Breaking changes
 
