@@ -25,11 +25,41 @@ async function fetchLine() {
   return response.text()
 }
 
+const TAGS = ['p', 'sub', 'a', 'strong', 'b', 'em', 'i', 'br']
+const ATTRIBUTES = ['align', 'href']
+
+// What is fetched is pushed to the default branch with nobody reading it, and
+// the docs site compiles the README as MDX. So it has to be the one paragraph
+// it is meant to be: no markdown structure, nothing a page would run, and no
+// link that leads anywhere but the author's site. A broken deploy must not wipe
+// the line either.
+function problemsOf(text) {
+  const line = text.trim()
+  const problems = []
+  if (line.length > 1500) problems.push('longer than 1500 characters')
+  if (!/^<p align="center">\s*<sub>[^]*<\/sub>\s*<\/p>$/.test(line)) problems.push('not one centered paragraph in <sub>')
+  if (!line.includes('kesha-antonov.com')) problems.push('no mention of kesha-antonov.com')
+  if (/[`{}]|<!--|^\s*#|^\s*(import|export)\s/m.test(line)) problems.push('markdown or code in it')
+  for (const [, slash, tag, attributes] of line.matchAll(/<(\/?)([^\s<>/]*)([^<>]*)>/g)) {
+    if (!TAGS.includes(tag)) problems.push(`a <${slash}${tag}> tag`)
+    const named = attributes.replace(/"[^"]*"/g, '""')
+    for (const [, name] of named.matchAll(/([^\s="/]+)/g))
+      if (!ATTRIBUTES.includes(name)) problems.push(`the attribute ${name}`)
+    if (/=(?!"")/.test(named)) problems.push('an attribute value without double quotes')
+  }
+  if (/[<>]/.test(line.replace(/<\/?[^\s<>/]*[^<>]*>/g, ''))) problems.push('a stray < or >')
+  for (const tag of ['<p', '</p>', '<sub>', '</sub>'])
+    if (line.split(tag).length !== 2) problems.push(`not exactly one ${tag}`)
+  for (const [, href] of line.matchAll(/href="([^"]*)"/g))
+    if (!/^https:\/\/kesha-antonov\.com(\/[^\s]*)?$/.test(href)) problems.push(`a link to ${href}`)
+  return problems
+}
+
 const block = local ? readFileSync(local, 'utf8') : await fetchLine()
 
-// A broken deploy must not wipe the line: the text has to look like the author line
-const looksRight = block.includes('<sub>') && block.includes('kesha-antonov.com')
-if (!looksRight) throw new Error('the canonical author line does not look right, nothing changed')
+const problems = problemsOf(block)
+if (problems.length > 0)
+  throw new Error(`the canonical author line does not look right (${problems.join(', ')}), nothing changed`)
 
 const readme = readFileSync(README, 'utf8')
 const from = readme.indexOf(START)

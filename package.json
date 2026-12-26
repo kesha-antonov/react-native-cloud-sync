@@ -123,6 +123,7 @@
     "validate:podspec": "ruby scripts/validate-podspec.rb",
     "check:objc": "bash scripts/check-objc-surface.sh",
     "check:catalyst": "bash scripts/check-catalyst.sh",
+    "check:feeds": "bash scripts/check-zone-feeds.sh",
     "check:docs": "node scripts/check-docs-style.mjs && node scripts/check-docs-links.mjs",
     "check:links": "node scripts/check-docs-links.mjs",
     "lint": "eslint .",
@@ -165,8 +166,14 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "peerDependencies": {
+    "expo": "*",
     "react": "*",
     "react-native": ">=0.71"
+  },
+  "peerDependenciesMeta": {
+    "expo": {
+      "optional": true
+    }
   },
   "codegenConfig": {
     "name": "RNCloudSyncSpec",

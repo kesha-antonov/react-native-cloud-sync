@@ -44,6 +44,52 @@ export async function mapLimit<T, R>(
   return out
 }
 
+/**
+ * How long calls wait for those ahead of them. What takes longer than this has
+ * run into trouble, which must not become that of all others.
+ */
+export const MAX_WAIT_MS = 5_000
+
+/**
+ * Lets only so many of the calls given to it run at a time, in the order they
+ * come. When some have to wait and none comes to an end for {@link MAX_WAIT_MS},
+ * the one that has run longest no longer counts.
+ */
+export function createLimiter(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  const waiting: (() => void)[] = []
+  /** Those that count, the oldest first. */
+  const running = new Set<object>()
+  let overdue: ReturnType<typeof setTimeout> | undefined
+
+  const goOn = (): void => {
+    clearTimeout(overdue)
+    while (running.size < limit && waiting.length > 0) waiting.shift()!()
+    if (waiting.length === 0) return
+    overdue = setTimeout(() => {
+      const [oldest] = running
+      running.delete(oldest)
+      goOn()
+    }, MAX_WAIT_MS)
+  }
+
+  return async (fn) => {
+    const call = {}
+    await new Promise<void>((start) => {
+      waiting.push(() => {
+        running.add(call)
+        start()
+      })
+      if (waiting.length === 1) goOn()
+    })
+    try {
+      return await fn()
+    }
+    finally {
+      if (running.delete(call)) goOn()
+    }
+  }
+}
+
 /** Splits `items` into runs of at most `size`. An empty list gives no runs. */
 export function chunk<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = []

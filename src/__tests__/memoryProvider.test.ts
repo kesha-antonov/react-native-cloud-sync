@@ -1,82 +1,70 @@
-import { createMemoryProvider } from '../providers/memory'
 import { ErrorCode } from '../errors'
+import { createMemoryProvider } from '../providers/memory'
+import { onOwnClock, wait } from './fakes'
 
-describe('fault injection', () => {
-  it('injects a typed failure that callers can branch on', async () => {
+/** The provider that apps test with, from `react-native-cloud-sync/testing`. */
+
+onOwnClock()
+
+describe('the memory provider', () => {
+  it('fails the way it is told to, for as long as it is told to, and counts what it is asked', async () => {
+    const offline = { code: ErrorCode.NETWORK_UNAVAILABLE }
     const mem = createMemoryProvider({
-      faults: { getItem: { code: ErrorCode.NOT_SIGNED_IN } },
+      initial: { k: 'v', other: 'v' }, faults: { getItem: { ...offline, times: 2, only: key => key === 'k' } },
     })
-    await expect(mem.getItem('k')).rejects.toMatchObject({ code: ErrorCode.NOT_SIGNED_IN })
+    await expect(mem.getItem('k')).rejects.toMatchObject({ ...offline, provider: 'memory' })
+    expect(await mem.getItem('other')).toBe('v')
+    await expect(mem.multiGet!(['other', 'k'])).rejects.toMatchObject(offline)
+    expect(await mem.multiGet!(['k', 'none'])).toEqual(['v', null])
+    mem.setFault('getItem', { ...offline, times: 1 })
+    await expect(mem.getItem('none')).rejects.toMatchObject(offline)
+    expect(await mem.getItem('none')).toBeNull()
+
+    const refusal = { code: ErrorCode.CONFLICT, retryAfterMs: 5, limitBytes: 1, actualBytes: 2, serverValue: 'theirs' }
+    mem.setFault('setItem', refusal)
+    await expect(mem.setItem('k', 'w')).rejects.toMatchObject(refusal)
+    mem.setFault('setItem', null)
+    await mem.multiSet!([['k', 'w']])
+    expect(await mem.multiGetWithMeta!(['k', 'other'])).toEqual(
+      ['w', 'v'].map(value => ({ value, modifiedAt: expect.any(Number) as number }))
+    )
+    expect(mem.calls).toEqual({ getItem: 7, setItem: 2, removeItem: 0, getAllKeys: 0, getAccountStatus: 0 })
+
+    const slow = createMemoryProvider({ latencyMs: 20 }).getItem('k')
+    expect(await Promise.race([slow, wait(5).then(() => 'later')])).toBe('later')
   })
 
-  it('can fail a fixed number of times and then succeed', async () => {
-    const mem = createMemoryProvider({
-      initial: { k: 'v' },
-      faults: { getItem: { code: ErrorCode.NETWORK_UNAVAILABLE, times: 2 } },
-    })
-
-    await expect(mem.getItem('k')).rejects.toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
-    await expect(mem.getItem('k')).rejects.toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
-    await expect(mem.getItem('k')).resolves.toBe('v')
-  })
-
-  it('counts calls so retry logic can be asserted', async () => {
-    const mem = createMemoryProvider()
-    await mem.setItem('a', '1')
-    await mem.setItem('b', '2')
-    await mem.getItem('a')
-
-    expect(mem.calls.setItem).toBe(2)
-    expect(mem.calls.getItem).toBe(1)
-  })
-})
-
-describe('account lifecycle', () => {
-  it('reports all five account states, not a boolean', async () => {
-    const mem = createMemoryProvider({ accountStatus: 'temporarilyUnavailable' })
-    // "temporarily unavailable" must be distinguishable from "no account":
-    // one means retry silently, the other means prompt the user to sign in.
-    await expect(mem.getAccountStatus()).resolves.toBe('temporarilyUnavailable')
-  })
-
-  it('delivers an identity-change event, the case that leaks user data', () => {
-    // MagisteriaApp stores an anonymous user id in iCloud and never observes
-    // NSUbiquityIdentityDidChange, so switching Apple ID silently keeps the
-    // previous user's identity. Apps need to see this to clear scoped state.
-    const mem = createMemoryProvider()
-    const seen: { identityChanged: boolean; status: string }[] = []
-    const unsubscribe = mem.onAccountChange?.((e) => {
-      seen.push({ identityChanged: e.identityChanged, status: e.status })
-    })
-
-    mem.emitAccountChange({ status: 'available', identityChanged: true })
-
-    expect(seen).toEqual([{ identityChanged: true, status: 'available' }])
-    unsubscribe?.()
-  })
-
-  it('stops delivering after unsubscribe', () => {
-    const mem = createMemoryProvider()
+  it('says how the account is and tells listeners of changes, until they stop or all is reset', async () => {
+    const mem = createMemoryProvider({ initial: { k: 'v' }, accountStatus: 'temporarilyUnavailable' })
     const seen: unknown[] = []
-    const unsubscribe = mem.onRemoteChange?.(e => seen.push(e))
-
-    mem.emitRemoteChange({ keys: ['a'] })
-    unsubscribe?.()
-    mem.emitRemoteChange({ keys: ['b'] })
-
-    expect(seen).toHaveLength(1)
-  })
-})
-
-describe('remote change events', () => {
-  it('carries the typed reason', () => {
-    const mem = createMemoryProvider()
-    const seen: string[] = []
-    mem.onRemoteChange?.(e => seen.push(e.reason))
-
-    mem.emitRemoteChange({ keys: ['k'], reason: 'quotaViolation' })
-    mem.emitRemoteChange({ keys: ['k'], reason: 'initialSync' })
-
-    expect(seen).toEqual(['quotaViolation', 'initialSync'])
+    const listen = () => [mem.onRemoteChange!(e => seen.push(e)), mem.onAccountChange!(e => seen.push(e))]
+    const change = (): void => {
+      mem.emitAccountChange({ identityChanged: true })
+      mem.emitRemoteChange({})
+      mem.emitRemoteChange({ keys: ['k'], reason: 'quotaViolation' })
+      mem.emitAccountChange({ status: 'noAccount' })
+    }
+    const stops = listen()
+    change()
+    expect(seen.splice(0)).toEqual([
+      { status: 'temporarilyUnavailable', identityChanged: true, provider: 'memory' },
+      { keys: [], reason: 'serverChange', provider: 'memory' },
+      { keys: ['k'], reason: 'quotaViolation', provider: 'memory' },
+      { status: 'noAccount', identityChanged: false, provider: 'memory' },
+    ])
+    expect(await mem.getAccountStatus()).toBe('noAccount')
+    for (const stop of stops) stop()
+    change()
+    expect(seen).toEqual([])
+    listen()
+    mem.setFault('getAccountStatus', { code: ErrorCode.TIMEOUT })
+    mem.setAvailable(false)
+    mem.setAccountId('alice')
+    mem.reset()
+    const now = [mem.isAvailable(), mem.getAccountStatus(), mem.getAccountId!(), mem.getAllKeys()]
+    expect(await Promise.all<unknown>(now)).toEqual([true, 'available', null, []])
+    expect(mem.calls).toMatchObject({ getAccountStatus: 1, getAllKeys: 1 })
+    change()
+    expect(seen).toEqual([])
   })
 })

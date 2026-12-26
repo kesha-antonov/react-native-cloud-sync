@@ -1,4 +1,5 @@
 import { CloudSyncError, ErrorCode } from '../errors'
+import { assertValue } from '../internal/keys'
 import type {
   AccountChangeEvent,
   AccountStatus,
@@ -194,6 +195,7 @@ export function createMemoryProvider(options: MemoryProviderOptions = {}): Memor
     },
 
     setItem: async (key: string, value: string) => {
+      assertValue(key, value, NAME_FOR_THIS)
       await gate('setItem', [key])
       data.set(key, { value, modifiedAt: Date.now() })
     },
@@ -224,6 +226,7 @@ export function createMemoryProvider(options: MemoryProviderOptions = {}): Memor
     },
 
     multiSet: async (entries: [string, string][]) => {
+      for (const [key, value] of entries) assertValue(key, value, NAME_FOR_THIS)
       await gate('setItem', entries.map(([k]) => k))
       const now = Date.now()
       for (const [key, value] of entries) data.set(key, { value, modifiedAt: now })

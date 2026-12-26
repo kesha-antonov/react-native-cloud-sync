@@ -20,6 +20,7 @@ const mockModule = {
   isAvailable: jest.fn(() => Promise.resolve(true)),
 
   kvGetAccountStatus: jest.fn(() => Promise.resolve('available')),
+  kvGetAccountId: jest.fn(() => Promise.resolve('_test-kv-account')),
   kvGetItem: jest.fn(() => Promise.resolve(null)),
   kvSetItem: jest.fn(() => Promise.resolve()),
   kvRemoveItem: jest.fn(() => Promise.resolve()),
@@ -43,7 +44,7 @@ const mockModule = {
   ckGetRecords: jest.fn((recordType, names) => Promise.resolve(names.map(key => ({ key })))),
   ckSaveRecords: jest.fn(() => Promise.resolve([])),
   ckDeleteRecords: jest.fn(() => Promise.resolve([])),
-  ckQueryRecordNames: jest.fn(() => Promise.resolve([])),
+  ckListRecordNames: jest.fn(() => Promise.resolve([])),
   ckCreateZone: jest.fn(() => Promise.resolve()),
   ckDeleteZone: jest.fn(() => Promise.resolve()),
   ckListZones: jest.fn(() => Promise.resolve([])),
@@ -57,6 +58,7 @@ const mockModule = {
   docList: jest.fn(() => Promise.resolve([])),
   docRemove: jest.fn(() => Promise.resolve(false)),
 
+  eventsReady: jest.fn(),
   setLogsEnabled: jest.fn(),
 
   addListener: jest.fn(),
@@ -88,12 +90,11 @@ jest.mock('react-native', () => ({
     return { OS: state.platform, select: objs => objs[state.platform] ?? objs.default }
   },
   NativeModules: { RNCloudSync: mockModule },
+  // Without a TurboModule, on the old architecture, React Native answers here with
+  // the module `NativeModules` has.
   TurboModuleRegistry: {
-    get: () => state.turboModule,
-    getEnforcing: () => {
-      if (state.turboModule == null) throw new Error('TurboModule RNCloudSync not found')
-      return state.turboModule
-    },
+    get: () => state.turboModule ?? mockModule,
+    getEnforcing: () => state.turboModule ?? mockModule,
   },
   NativeEventEmitter: MockNativeEventEmitter,
   // The store's auto-flush wiring listens for foreground transitions. Provided

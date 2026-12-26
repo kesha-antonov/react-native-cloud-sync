@@ -1,178 +1,93 @@
-import { cloudKitBackup } from '../providers/cloudKitBackup'
-import { ErrorCode } from '../errors'
+import { configureCloudKit, __resetConfig } from '../config'
+import { type CloudSyncError, ErrorCode } from '../errors'
+import { type BackupProgressEvent, cloudKitBackup } from '../providers/cloudKitBackup'
+import { native, serveCloudKit } from './fakes'
 
-interface Harness {
-  module: {
-    ckSaveAsset: jest.Mock
-    ckFetchAsset: jest.Mock
-  }
-  emit: (name: string, payload: unknown) => void
-  setPlatform: (os: string) => void
-  reset: () => void
-}
+const { ckSaveAsset, ckFetchAsset, ckCancelAsset, ckDeleteRecord } = native.module
 
-const harness = (globalThis as unknown as { __RNCloudSync: Harness }).__RNCloudSync
+const offline = Object.assign(new Error('offline'), { code: ErrorCode.NETWORK_UNAVAILABLE })
+const outcome = (work: Promise<unknown>): Promise<unknown> => work.then(value => value, (e: CloudSyncError) => e.code)
+/** The system reports how far a transfer is. */
+const move = (bytesTransferred: number, bytesTotal: number, of: object = {}): void =>
+  native.emit('assetProgress', { recordName: 'backup', fieldName: 'file', bytesTransferred, bytesTotal, ...of })
 
-afterEach(() => harness.reset())
-
-describe('cloudKitBackup on a non-native platform', () => {
-  beforeEach(() => harness.setPlatform('android'))
-
-  // cloudKitAssets now has a real REST path over CloudKit Web Services, so an
-  // unconfigured client says so specifically - the same as every other REST
-  // operation on this provider - rather than a blanket "not supported".
-  it('save rejects with ERR_CONTAINER_MISCONFIGURED when CloudKit is not configured', async () => {
-    await expect(
-      cloudKitBackup.save('/tmp/db.sqlite')
-    ).rejects.toMatchObject({ code: ErrorCode.CONTAINER_MISCONFIGURED })
-  })
-
-  // Omitting `destinationUri` still relies on a native temporary directory
-  // this package has no REST equivalent for, so it stays UNSUPPORTED_PLATFORM
-  // regardless of CloudKit configuration - checked before any network call.
-  it('restore rejects with ERR_UNSUPPORTED_PLATFORM when destinationUri is omitted', async () => {
-    await expect(cloudKitBackup.restore()).rejects.toMatchObject({
-      code: ErrorCode.UNSUPPORTED_PLATFORM,
-    })
-  })
+afterEach(() => {
+  native.reset()
+  __resetConfig()
 })
 
-describe('cloudKitBackup on iOS', () => {
-  it('save uses the default record/field names', async () => {
-    harness.module.ckSaveAsset.mockResolvedValueOnce(undefined)
-
-    await cloudKitBackup.save('/tmp/db.sqlite')
-
-    expect(harness.module.ckSaveAsset).toHaveBeenCalledWith(
-      'KVBlob', 'backup', 'file', '/tmp/db.sqlite', null
-    )
-  })
-
-  it('save reports progress scoped to this transfer, as a fraction', async () => {
-    const onProgress = jest.fn()
-    harness.module.ckSaveAsset.mockImplementationOnce(() => {
-      harness.emit('assetProgress', {
-        recordName: 'backup',
-        fieldName: 'file',
-        bytesTransferred: 250,
-        bytesTotal: 500,
-      })
-      return Promise.resolve()
+it('is one file under a name of its own, or under the one the app gives', async () => {
+  const calls: unknown[][] = []
+  for (const [name, answer] of Object.entries({ ckSaveAsset, ckFetchAsset, ckCancelAsset, ckDeleteRecord }))
+    answer.mockImplementation((...args: unknown[]) => {
+      calls.push([name, ...args])
+      // Which nobody has asked to hear of.
+      move(1, 2)
+      return Promise.resolve(name === 'ckFetchAsset' ? args[3] : true)
     })
+  await cloudKitBackup.save('/db')
+  // None has been saved, or it is not wanted anywhere in particular.
+  expect(await cloudKitBackup.restore()).toBeNull()
+  expect(await cloudKitBackup.cancel()).toBe(true)
+  await cloudKitBackup.remove()
+  expect(calls.splice(0)).toEqual([
+    ['ckSaveAsset', 'KVBlob', 'backup', 'file', '/db', null],
+    ['ckFetchAsset', 'backup', 'file', null, null],
+    ['ckCancelAsset', 'backup', 'file'],
+    // A transfer that is still running would bring it back.
+    ['ckCancelAsset', 'backup', 'file'],
+    ['ckDeleteRecord', 'backup', null],
+  ])
 
-    await cloudKitBackup.save('/tmp/db.sqlite', { onProgress })
-
-    expect(onProgress).toHaveBeenCalledTimes(1)
-    expect(onProgress).toHaveBeenCalledWith({
-      bytesTransferred: 250,
-      bytesTotal: 500,
-      fraction: 0.5,
-    })
-  })
-
-  it('ignores progress events for a different record or field', async () => {
-    const onProgress = jest.fn()
-    harness.module.ckSaveAsset.mockImplementationOnce(() => {
-      harness.emit('assetProgress', {
-        recordName: 'someone-elses-upload',
-        fieldName: 'file',
-        bytesTransferred: 1,
-        bytesTotal: 2,
-      })
-      harness.emit('assetProgress', {
-        recordName: 'backup',
-        fieldName: 'thumbnail',
-        bytesTransferred: 1,
-        bytesTotal: 2,
-      })
-      return Promise.resolve()
-    })
-
-    await cloudKitBackup.save('/tmp/db.sqlite', { onProgress })
-
-    expect(onProgress).not.toHaveBeenCalled()
-  })
-
-  it('unsubscribes once the transfer settles, so later events are not delivered', async () => {
-    const onProgress = jest.fn()
-    harness.module.ckSaveAsset.mockResolvedValueOnce(undefined)
-
-    await cloudKitBackup.save('/tmp/db.sqlite', { onProgress })
-    harness.emit('assetProgress', {
-      recordName: 'backup', fieldName: 'file', bytesTransferred: 500, bytesTotal: 500,
-    })
-
-    expect(onProgress).not.toHaveBeenCalled()
-  })
-
-  it('unsubscribes even when the transfer fails', async () => {
-    const onProgress = jest.fn()
-    harness.module.ckSaveAsset.mockRejectedValueOnce(
-      Object.assign(new Error('nope'), { code: ErrorCode.NETWORK_UNAVAILABLE })
-    )
-
-    await expect(cloudKitBackup.save('/tmp/db.sqlite', { onProgress })).rejects.toThrow()
-    harness.emit('assetProgress', {
-      recordName: 'backup', fieldName: 'file', bytesTransferred: 1, bytesTotal: 1,
-    })
-
-    expect(onProgress).not.toHaveBeenCalled()
-  })
-
-  it('restore resolves the local path and reports progress', async () => {
-    const onProgress = jest.fn()
-    harness.module.ckFetchAsset.mockImplementationOnce(() => {
-      harness.emit('assetProgress', {
-        recordName: 'backup',
-        fieldName: 'file',
-        bytesTransferred: 500,
-        bytesTotal: 500,
-      })
-      return Promise.resolve('/tmp/rncs-backup-file')
-    })
-
-    const path = await cloudKitBackup.restore({ onProgress })
-
-    expect(path).toBe('/tmp/rncs-backup-file')
-    expect(onProgress).toHaveBeenCalledWith({
-      bytesTransferred: 500,
-      bytesTotal: 500,
-      fraction: 1,
-    })
-  })
-
-  it('restore resolves null when no backup exists yet', async () => {
-    harness.module.ckFetchAsset.mockResolvedValueOnce(null)
-
-    await expect(cloudKitBackup.restore()).resolves.toBeNull()
-  })
-
-  it('honours a custom recordName/fieldName/zoneName', async () => {
-    harness.module.ckFetchAsset.mockResolvedValueOnce('/tmp/x')
-
-    await cloudKitBackup.restore({ recordName: 'export-2026', fieldName: 'blob', zoneName: 'Exports' })
-
-    expect(harness.module.ckFetchAsset).toHaveBeenCalledWith('export-2026', 'blob', 'Exports', null)
-  })
+  const names = { recordName: 'export', fieldName: 'db', zoneName: 'Exports' }
+  await cloudKitBackup.save('/db', names)
+  expect(await cloudKitBackup.restore({ ...names, destinationUri: '/docs/db' })).toBe('/docs/db')
+  await cloudKitBackup.cancel(names)
+  await cloudKitBackup.remove(names)
+  expect(calls).toEqual([
+    ['ckSaveAsset', 'KVBlob', 'export', 'db', '/db', 'Exports'],
+    ['ckFetchAsset', 'export', 'db', 'Exports', '/docs/db'],
+    ['ckCancelAsset', 'export', 'db'],
+    ['ckCancelAsset', 'export', 'db'],
+    ['ckDeleteRecord', 'export', 'Exports'],
+  ])
 })
 
-describe('restoring somewhere the user can reach', () => {
-  it('passes a destination through, for an export rather than an in-app restore', async () => {
-    harness.module.ckFetchAsset.mockResolvedValueOnce('file:///docs/backup.sqlite')
+it('tells about its own transfer, as long as that runs', async () => {
+  const seen: BackupProgressEvent[] = []
+  const onProgress = (e: BackupProgressEvent): void => void seen.push(e)
+  for (const [asset, start] of [
+    [ckSaveAsset, () => cloudKitBackup.save('/db', { onProgress })],
+    [ckFetchAsset, () => cloudKitBackup.restore({ onProgress })],
+  ] as const)
+    for (const end of [() => Promise.resolve(undefined), () => Promise.reject(offline)]) {
+      asset.mockImplementationOnce(() => {
+        // An older backup does not say how large it is.
+        move(1, 0)
+        move(250, 500)
+        move(1, 2, { recordName: 'another' })
+        move(1, 2, { fieldName: 'thumbnail' })
+        return end()
+      })
+      await outcome(start())
+      move(500, 500)
+      expect(seen.splice(0)).toEqual([
+        { bytesTransferred: 1, bytesTotal: 0, fraction: 0 }, { bytesTransferred: 250, bytesTotal: 500, fraction: 0.5 },
+      ])
+    }
+})
 
-    await expect(cloudKitBackup.restore({
-      destinationUri: 'file:///docs/backup.sqlite',
-    })).resolves.toBe('file:///docs/backup.sqlite')
+it('is only removed once its transfer has been stopped, which cannot be done over REST', async () => {
+  ckDeleteRecord.mockRejectedValueOnce(offline)
+  expect(await outcome(cloudKitBackup.remove())).toBe(ErrorCode.NETWORK_UNAVAILABLE)
+  ckCancelAsset.mockRejectedValueOnce(offline)
+  expect(await outcome(cloudKitBackup.remove())).toBe(ErrorCode.NETWORK_UNAVAILABLE)
+  expect(ckDeleteRecord).toHaveBeenCalledTimes(1)
 
-    expect(harness.module.ckFetchAsset).toHaveBeenCalledWith(
-      'backup', 'file', null, 'file:///docs/backup.sqlite'
-    )
-  })
-
-  it('defaults to a temporary path when the caller does not care', async () => {
-    // Fine for restoring straight back into the app; wrong for anything the
-    // user keeps, since iOS may reclaim the temporary directory.
-    await cloudKitBackup.restore()
-    expect(harness.module.ckFetchAsset).toHaveBeenCalledWith('backup', 'file', null, null)
-  })
+  native.setPlatform('android')
+  const { config, requests } = serveCloudKit()
+  configureCloudKit(config)
+  await cloudKitBackup.remove()
+  expect(requests).toMatchObject([{ path: '/records/modify', names: ['backup'] }])
+  expect(ckCancelAsset).toHaveBeenCalledTimes(2)
 })

@@ -7,13 +7,13 @@
 #endif
 
 @implementation RNCloudSync {
-    // Events that arrived before JS was ready to receive them.
+    // Events that fired before JS listened for them.
     NSMutableArray<NSDictionary *> *_pendingEvents;
-    BOOL _jsReady;
-    // Legacy architecture only: JS had listeners and then removed them all.
-    // Events in that state are dropped rather than buffered - buffering them
-    // replayed arbitrarily old changes to whoever subscribed next.
-    BOOL _unobserved;
+    // The names of the events JS has listened for, now or before. One that
+    // fires while nobody listens any more is dropped in JS rather than buffered
+    // here - buffering it replayed arbitrarily old changes to whoever
+    // subscribed next.
+    NSMutableSet<NSString *> *_listenedEvents;
 }
 
 // Hard ceiling on buffered events. Coalescing below keeps the buffer small in
@@ -34,34 +34,82 @@ RCT_EXPORT_MODULE(RNCloudSync)
 #ifdef RCT_NEW_ARCH_ENABLED
     self = [super init];
 #else
+    // Without the listener count RCTEventEmitter keeps, and so without its
+    // `startObserving`: `eventsReady:` says when to send, on both architectures.
     self = [super initWithDisabledObservation];
 #endif
     if (self) {
         _pendingEvents = [NSMutableArray new];
-        _jsReady = NO;
+        _listenedEvents = [NSMutableSet new];
 
         __weak RNCloudSync *weakSelf = self;
-        CloudSyncImpl.shared.emit = ^(NSString *name, NSDictionary *payload) {
+        [CloudSyncImpl.shared attach:(__bridge void *)self
+                                emit:^(NSString *name, NSDictionary *payload) {
             [weakSelf safeEmitEvent:name value:payload];
-        };
-        CloudSyncImpl.shared.emitOwner = (__bridge void *)self;
-        [CloudSyncImpl.shared startObserving];
+        }];
     }
     return self;
 }
 
+// React Native calls this on both architectures before it takes down what
+// events are sent through. An event sent after that asserts on the legacy
+// bridge, and on the New Architecture up to at least 0.83 it calls into a freed
+// module: the callback codegen generates there does not keep it alive.
+- (void)invalidate
+{
+    [CloudSyncImpl.shared detach:(__bridge void *)self];
+    @synchronized(self) {
+        // Nil, so that an event already on its way ends here.
+        _pendingEvents = nil;
+        _listenedEvents = nil;
+    }
+#ifndef RCT_NEW_ARCH_ENABLED
+    [super invalidate];
+#endif
+}
+
 - (void)dealloc
 {
-    // Only tear down if this instance is still the one wired up. Across a
-    // reload the replacement module installs its own callback before this
-    // dealloc runs, and clearing it here would silence every event until the
-    // next reload. Pointer comparison only - the pointee may already be gone.
-    if (CloudSyncImpl.shared.emitOwner == (__bridge void *)self) {
-        [CloudSyncImpl.shared stopObserving];
-        CloudSyncImpl.shared.emit = nil;
-        CloudSyncImpl.shared.emitOwner = NULL;
-    }
+    // Does nothing once another instance is wired up. Across a reload the
+    // replacement module attaches before this dealloc runs, and clearing its
+    // callback here would silence every event until the next reload.
+    [CloudSyncImpl.shared detach:(__bridge void *)self];
 }
+
+#pragma mark - Arguments
+
+// Swift takes these arguments as `String` and `[String]`, and anything else
+// raises or traps on its way there, where nothing can catch it: one wrong
+// argument from JS ended the app. Anything can arrive, too. A TurboModule hands
+// a number or an object to an `NSString *` argument as it is, and so does a
+// release build on the legacy bridge.
+static BOOL RNCloudSyncIsString(id value)
+{
+    return [value isKindOfClass:[NSString class]];
+}
+
+static BOOL RNCloudSyncIsStringArray(id value)
+{
+    if (![value isKindOfClass:[NSArray class]]) return NO;
+    for (id item in (NSArray *)value) {
+        if (!RNCloudSyncIsString(item)) return NO;
+    }
+    return YES;
+}
+
+// Each of these rejects the call and returns from the method it stands in when
+// the argument is not what Swift declares.
+#define RNCS_REQUIRE(condition, message) \
+    if (!(condition)) { \
+        reject(CloudSyncErrorCode.invalidKey, message, nil); \
+        return; \
+    }
+#define RNCS_STRING(argument) \
+    RNCS_REQUIRE(RNCloudSyncIsString(argument), @"'" #argument "' must be a string.")
+#define RNCS_STRING_OR_NULL(argument) \
+    RNCS_REQUIRE(argument == nil || RNCloudSyncIsString(argument), @"'" #argument "' must be a string or null.")
+#define RNCS_STRINGS(argument) \
+    RNCS_REQUIRE(RNCloudSyncIsStringArray(argument), @"'" #argument "' must be an array of strings.")
 
 #pragma mark - Event emission
 
@@ -75,27 +123,26 @@ RCT_EXPORT_MODULE(RNCloudSync)
 // shows up as a rare SIGABRT rather than something you hit while developing.
 - (void)safeEmitEvent:(NSString *)name value:(NSDictionary *)payload
 {
+    // Sent under the lock too: that only queues the event for the JS thread, and
+    // it keeps a new event from overtaking the buffered ones `eventsReady:` is
+    // sending, or from going out after `invalidate`.
     @synchronized(self) {
-        if (!_jsReady) {
-            if (!_unobserved) {
-                [self bufferEvent:name value:payload];
-            }
-            return;
+        if ([_listenedEvents containsObject:name]) {
+            [self dispatchEvent:name value:payload];
+        } else if (![name isEqualToString:@"assetProgress"]) {
+            // Not progress: JS starts every transfer, so whoever wants to follow
+            // one listens by then, and later its figures are of no use.
+            [self bufferEvent:name value:payload];
         }
     }
-    [self dispatchEvent:name value:payload];
 }
 
 // What makes two pending events interchangeable, so only the newest is kept:
-// an account change per provider (only the current status matters), a
-// transfer's progress per record+field (only the latest figure matters), and
-// a remote change per provider+reason (whose key lists are merged).
+// an account change per provider (the current status matters, and whether any
+// of them was another user), and a remote change per provider+reason (whose key
+// lists are merged).
 static NSString *RNCloudSyncCoalesceKey(NSString *name, NSDictionary *payload)
 {
-    if ([name isEqualToString:@"assetProgress"]) {
-        return [NSString stringWithFormat:@"%@|%@|%@", name,
-                payload[@"recordName"] ?: @"", payload[@"fieldName"] ?: @""];
-    }
     if ([name isEqualToString:@"remoteChange"]) {
         return [NSString stringWithFormat:@"%@|%@|%@", name,
                 payload[@"provider"] ?: @"", payload[@"reason"] ?: @""];
@@ -122,6 +169,17 @@ static NSString *RNCloudSyncCoalesceKey(NSString *name, NSDictionary *payload)
             if ([newKeys isKindOfClass:[NSArray class]]) [keys addObjectsFromArray:newKeys];
             NSMutableDictionary *merged = [payload mutableCopy];
             merged[@"keys"] = keys.array;
+            value = merged;
+        } else if ([name isEqualToString:@"accountChange"]
+                   && [existing[@"value"][@"identityChanged"] boolValue]
+                   && ![payload[@"identityChanged"] boolValue]) {
+            // Another user did sign in, whatever the account has done since.
+            NSMutableDictionary *merged = [payload mutableCopy];
+            merged[@"identityChanged"] = @YES;
+            // The key-value store's status comes with that report only, and its
+            // listeners would take CloudKit's status for their own without it.
+            id kvStatus = existing[@"value"][@"kvStatus"];
+            if (kvStatus != nil && merged[@"kvStatus"] == nil) merged[@"kvStatus"] = kvStatus;
             value = merged;
         }
         [_pendingEvents removeObjectAtIndex:i];
@@ -151,43 +209,36 @@ static NSString *RNCloudSyncCoalesceKey(NSString *name, NSDictionary *payload)
 #endif
 }
 
-- (void)flushPendingEvents
+// JS calls this right after it attaches a listener for `eventName`.
+//
+// Only JS knows. On the New Architecture the emitter drops an event that has no
+// listeners without a word, and the module gets that emitter when it is
+// created, before JS can have attached anything: a buffer flushed then went
+// nowhere. And by name, since the listeners of one app attach at different
+// times: the store follows the account from its first operation on, and remote
+// changes from the first listener on.
+- (void)_eventsReadyInternal:(NSString *)eventName
 {
-    NSArray<NSDictionary *> *pending;
+    if (!RNCloudSyncIsString(eventName)) return;
     @synchronized(self) {
-        _jsReady = YES;
-        _unobserved = NO;
-        pending = [_pendingEvents copy];
-        [_pendingEvents removeAllObjects];
-    }
-    for (NSDictionary *event in pending) {
-        [self dispatchEvent:event[@"name"] value:event[@"value"]];
+        [_listenedEvents addObject:eventName];
+        NSIndexSet *ready = [_pendingEvents indexesOfObjectsPassingTest:
+            ^BOOL(NSDictionary *event, NSUInteger index, BOOL *stop) {
+                return [event[@"name"] isEqualToString:eventName];
+            }];
+        if (ready.count == 0) return;
+        NSArray<NSDictionary *> *events = [_pendingEvents objectsAtIndexes:ready];
+        [_pendingEvents removeObjectsAtIndexes:ready];
+        for (NSDictionary *event in events) {
+            [self dispatchEvent:event[@"name"] value:event[@"value"]];
+        }
     }
 }
 
-#ifdef RCT_NEW_ARCH_ENABLED
-- (void)setEventEmitterCallback:(EventEmitterCallbackWrapper *)eventEmitterCallbackWrapper
-{
-    [super setEventEmitterCallback:eventEmitterCallbackWrapper];
-    [self flushPendingEvents];
-}
-#else
+#ifndef RCT_NEW_ARCH_ENABLED
 - (NSArray<NSString *> *)supportedEvents
 {
     return @[@"remoteChange", @"accountChange", @"assetProgress"];
-}
-
-- (void)startObserving
-{
-    [self flushPendingEvents];
-}
-
-- (void)stopObserving
-{
-    @synchronized(self) {
-        _jsReady = NO;
-        _unobserved = YES;
-    }
 }
 #endif
 
@@ -249,8 +300,21 @@ RCT_EXPORT_METHOD(kvGetAccountStatus:(RCTPromiseResolveBlock)resolve rejecter:(R
 }
 #endif
 
+- (void)kvGetAccountId:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    [CloudSyncImpl.shared kvGetAccountIdWithResolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(kvGetAccountId:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self kvGetAccountId:resolve reject:reject];
+}
+#endif
+
 - (void)kvGetItem:(NSString *)key resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(key)
     [CloudSyncImpl.shared kvGetItem:key resolve:resolve reject:reject];
 }
 
@@ -263,6 +327,8 @@ RCT_EXPORT_METHOD(kvGetItem:(NSString *)key resolver:(RCTPromiseResolveBlock)res
 
 - (void)kvSetItem:(NSString *)key value:(NSString *)value resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(key)
+    RNCS_STRING(value)
     [CloudSyncImpl.shared kvSetItem:key value:value resolve:resolve reject:reject];
 }
 
@@ -275,6 +341,7 @@ RCT_EXPORT_METHOD(kvSetItem:(NSString *)key value:(NSString *)value resolver:(RC
 
 - (void)kvRemoveItem:(NSString *)key resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(key)
     [CloudSyncImpl.shared kvRemoveItem:key resolve:resolve reject:reject];
 }
 
@@ -287,6 +354,7 @@ RCT_EXPORT_METHOD(kvRemoveItem:(NSString *)key resolver:(RCTPromiseResolveBlock)
 
 - (void)kvGetItems:(NSArray<NSString *> *)keys resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRINGS(keys)
     [CloudSyncImpl.shared kvGetItems:keys resolve:resolve reject:reject];
 }
 
@@ -299,6 +367,8 @@ RCT_EXPORT_METHOD(kvGetItems:(NSArray<NSString *> *)keys resolver:(RCTPromiseRes
 
 - (void)kvSetItems:(NSArray<NSString *> *)keys values:(NSArray<NSString *> *)values resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRINGS(keys)
+    RNCS_STRINGS(values)
     [CloudSyncImpl.shared kvSetItems:keys values:values resolve:resolve reject:reject];
 }
 
@@ -311,6 +381,7 @@ RCT_EXPORT_METHOD(kvSetItems:(NSArray<NSString *> *)keys values:(NSArray<NSStrin
 
 - (void)kvRemoveItems:(NSArray<NSString *> *)keys resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRINGS(keys)
     [CloudSyncImpl.shared kvRemoveItems:keys resolve:resolve reject:reject];
 }
 
@@ -371,6 +442,9 @@ RCT_EXPORT_METHOD(kvGetUsage:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromis
 
 - (void)ckGetRecord:(NSString *)recordType recordName:(NSString *)recordName zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordType)
+    RNCS_STRING(recordName)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckGetRecord:recordType recordName:recordName zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
 }
 
@@ -383,6 +457,10 @@ RCT_EXPORT_METHOD(ckGetRecord:(NSString *)recordType recordName:(NSString *)reco
 
 - (void)ckSaveRecord:(NSString *)recordType recordName:(NSString *)recordName value:(NSString *)value zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordType)
+    RNCS_STRING(recordName)
+    RNCS_STRING(value)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckSaveRecord:recordType recordName:recordName value:value zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
 }
 
@@ -395,6 +473,8 @@ RCT_EXPORT_METHOD(ckSaveRecord:(NSString *)recordType recordName:(NSString *)rec
 
 - (void)ckDeleteRecord:(NSString *)recordName zoneName:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordName)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckDeleteRecord:recordName zoneName:zoneName resolve:resolve reject:reject];
 }
 
@@ -419,6 +499,9 @@ RCT_EXPORT_METHOD(ckGetUserId:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromi
 
 - (void)ckGetRecords:(NSString *)recordType recordNames:(NSArray<NSString *> *)recordNames zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordType)
+    RNCS_STRINGS(recordNames)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckGetRecords:recordType recordNames:recordNames zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
 }
 
@@ -431,6 +514,10 @@ RCT_EXPORT_METHOD(ckGetRecords:(NSString *)recordType recordNames:(NSArray<NSStr
 
 - (void)ckSaveRecords:(NSString *)recordType recordNames:(NSArray<NSString *> *)recordNames values:(NSArray<NSString *> *)values zoneName:(NSString *)zoneName encrypted:(BOOL)encrypted resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordType)
+    RNCS_STRINGS(recordNames)
+    RNCS_STRINGS(values)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckSaveRecords:recordType recordNames:recordNames values:values zoneName:zoneName encrypted:encrypted resolve:resolve reject:reject];
 }
 
@@ -443,6 +530,8 @@ RCT_EXPORT_METHOD(ckSaveRecords:(NSString *)recordType recordNames:(NSArray<NSSt
 
 - (void)ckDeleteRecords:(NSArray<NSString *> *)recordNames zoneName:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRINGS(recordNames)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckDeleteRecords:recordNames zoneName:zoneName resolve:resolve reject:reject];
 }
 
@@ -453,20 +542,23 @@ RCT_EXPORT_METHOD(ckDeleteRecords:(NSArray<NSString *> *)recordNames zoneName:(N
 }
 #endif
 
-- (void)ckQueryRecordNames:(NSString *)recordType zoneName:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+- (void)ckListRecordNames:(NSString *)recordType zoneName:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
-    [CloudSyncImpl.shared ckQueryRecordNames:recordType zoneName:zoneName resolve:resolve reject:reject];
+    RNCS_STRING(recordType)
+    RNCS_STRING(zoneName)
+    [CloudSyncImpl.shared ckListRecordNames:recordType zoneName:zoneName resolve:resolve reject:reject];
 }
 
 #ifndef RCT_NEW_ARCH_ENABLED
-RCT_EXPORT_METHOD(ckQueryRecordNames:(NSString *)recordType zoneName:(NSString *)zoneName resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXPORT_METHOD(ckListRecordNames:(NSString *)recordType zoneName:(NSString *)zoneName resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
-    [self ckQueryRecordNames:recordType zoneName:zoneName resolve:resolve reject:reject];
+    [self ckListRecordNames:recordType zoneName:zoneName resolve:resolve reject:reject];
 }
 #endif
 
 - (void)ckCreateZone:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(zoneName)
     [CloudSyncImpl.shared ckCreateZone:zoneName resolve:resolve reject:reject];
 }
 
@@ -479,6 +571,7 @@ RCT_EXPORT_METHOD(ckCreateZone:(NSString *)zoneName resolver:(RCTPromiseResolveB
 
 - (void)ckDeleteZone:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(zoneName)
     [CloudSyncImpl.shared ckDeleteZone:zoneName resolve:resolve reject:reject];
 }
 
@@ -503,6 +596,11 @@ RCT_EXPORT_METHOD(ckListZones:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromi
 
 - (void)ckSaveAsset:(NSString *)recordType recordName:(NSString *)recordName fieldName:(NSString *)fieldName fileUri:(NSString *)fileUri zoneName:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordType)
+    RNCS_STRING(recordName)
+    RNCS_STRING(fieldName)
+    RNCS_STRING(fileUri)
+    RNCS_STRING_OR_NULL(zoneName)
     [CloudSyncImpl.shared ckSaveAsset:recordType recordName:recordName fieldName:fieldName fileUri:fileUri zoneName:zoneName resolve:resolve reject:reject];
 }
 
@@ -515,6 +613,10 @@ RCT_EXPORT_METHOD(ckSaveAsset:(NSString *)recordType recordName:(NSString *)reco
 
 - (void)ckFetchAsset:(NSString *)recordName fieldName:(NSString *)fieldName zoneName:(NSString *)zoneName destinationUri:(NSString *)destinationUri resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordName)
+    RNCS_STRING(fieldName)
+    RNCS_STRING_OR_NULL(zoneName)
+    RNCS_STRING_OR_NULL(destinationUri)
     [CloudSyncImpl.shared ckFetchAsset:recordName fieldName:fieldName zoneName:zoneName destinationUri:destinationUri resolve:resolve reject:reject];
 }
 
@@ -527,6 +629,8 @@ RCT_EXPORT_METHOD(ckFetchAsset:(NSString *)recordName fieldName:(NSString *)fiel
 
 - (void)ckCancelAsset:(NSString *)recordName fieldName:(NSString *)fieldName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(recordName)
+    RNCS_STRING(fieldName)
     [CloudSyncImpl.shared ckCancelAsset:recordName fieldName:fieldName resolve:resolve reject:reject];
 }
 
@@ -551,6 +655,8 @@ RCT_EXPORT_METHOD(docIsAvailable:(RCTPromiseResolveBlock)resolve rejecter:(RCTPr
 
 - (void)docSave:(NSString *)fileUri name:(NSString *)name resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(fileUri)
+    RNCS_STRING(name)
     [CloudSyncImpl.shared docSave:fileUri name:name resolve:resolve reject:reject];
 }
 
@@ -563,6 +669,8 @@ RCT_EXPORT_METHOD(docSave:(NSString *)fileUri name:(NSString *)name resolver:(RC
 
 - (void)docFetch:(NSString *)name destinationUri:(NSString *)destinationUri timeoutMs:(double)timeoutMs resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(name)
+    RNCS_STRING_OR_NULL(destinationUri)
     [CloudSyncImpl.shared docFetch:name destinationUri:destinationUri timeoutMs:@(timeoutMs) resolve:resolve reject:reject];
 }
 
@@ -587,6 +695,7 @@ RCT_EXPORT_METHOD(docList:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRe
 
 - (void)docRemove:(NSString *)name resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
+    RNCS_STRING(name)
     [CloudSyncImpl.shared docRemove:name resolve:resolve reject:reject];
 }
 
@@ -597,14 +706,26 @@ RCT_EXPORT_METHOD(docRemove:(NSString *)name resolver:(RCTPromiseResolveBlock)re
 }
 #endif
 
-// The only void method here, and so the only one where both architectures want
-// the exact same selector: RCT_EXPORT_METHOD(setLogsEnabled:) expands to
+// The void methods, and so the ones where both architectures want the exact
+// same selector: RCT_EXPORT_METHOD(setLogsEnabled:) expands to
 // `-setLogsEnabled:`, which collides with the protocol method of the same name.
 // The promise methods avoid this by accident - their legacy exports use
 // `resolver:`/`rejecter:` where the protocol uses `resolve:`/`reject:`.
 //
 // So share one implementation and give each architecture a thin wrapper, the
 // same shape react-native-background-downloader uses for its void methods.
+#ifdef RCT_NEW_ARCH_ENABLED
+- (void)eventsReady:(NSString *)eventName
+{
+    [self _eventsReadyInternal:eventName];
+}
+#else
+RCT_EXPORT_METHOD(eventsReady:(NSString *)eventName)
+{
+    [self _eventsReadyInternal:eventName];
+}
+#endif
+
 - (void)_setLogsEnabledInternal:(BOOL)enabled
 {
     [CloudSyncImpl.shared setLogsEnabled:enabled];

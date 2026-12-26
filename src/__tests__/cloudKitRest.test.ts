@@ -1,490 +1,554 @@
-import { CloudKitRestClient, byteLength } from '../internal/cloudKitRest'
-import { ErrorCode, isCloudSyncError } from '../errors'
+import { type CloudSyncError, ErrorCode } from '../errors'
+import { type CloudKitRestClient, KV_ZONE } from '../internal/cloudKitRest'
+import { type CloudKitReply, each, failureOf, onOwnClock, serveCloudKit, wait } from './fakes'
 
-interface FetchCall { url: string; body: unknown }
+onOwnClock()
 
-function makeClient(
-  responses: { status?: number; json: unknown }[],
-  overrides: {
-    onAuthExpired?: () => void
-    authToken?: string | null
-    xhrImpl?: () => XMLHttpRequest
-  } = {}
-) {
-  const calls: FetchCall[] = []
-  let i = 0
+type Call = (client: CloudKitRestClient) => Promise<unknown>
 
-  const fetchImpl = ((url: string, init: RequestInit) => {
-    const rawBody = typeof init.body === 'string' ? init.body : null
-    calls.push({ url, body: rawBody != null ? JSON.parse(rawBody) : null })
-    const r = responses[Math.min(i, responses.length - 1)]
-    i += 1
-    const status = r.status ?? 200
-    return Promise.resolve({
-      ok: status >= 200 && status < 300,
-      status,
-      json: () => Promise.resolve(r.json),
-      text: () => Promise.resolve(JSON.stringify(r.json)),
-      headers: new Headers(),
-    } as unknown as Response)
-  }) as unknown as typeof fetch
+const MIB = 1024 * 1024
+const ZONE = { zoneName: KV_ZONE }
+const NO_ZONE = { serverErrorCode: 'ZONE_NOT_FOUND', reason: 'Zone does not exist' }
+const BUSY = { serverErrorCode: 'THROTTLED', reason: 'slow down', retryAfter: 7 }
+/** A failure that does not say what it is about. */
+const ODD = { serverErrorCode: 'BAD_REQUEST', reason: 'unexpected' }
+const MANY = Array.from({ length: 450 }, (_, i) => `k${i}`)
 
-  const client = new CloudKitRestClient({
-    containerIdentifier: 'iCloud.test',
-    apiToken: 'api-token',
-    environment: 'development',
-    getAuthToken: () => (overrides.authToken === undefined ? 'web-token' : overrides.authToken),
-    onAuthExpired: overrides.onAuthExpired,
-    fetchImpl,
-    xhrImpl: overrides.xhrImpl,
-  })
-  return { client, calls }
+const record = (recordName: string, value: string) =>
+  ({ recordName, recordType: 'KVBlob', fields: { value: { value } } })
+
+/** One result for each record a request is about. */
+const results = (names: string[], result: object): CloudKitReply =>
+  ({ json: { records: names.map(recordName => ({ recordName, ...result })) } })
+
+const failure = async (work: Promise<unknown>): Promise<CloudSyncError> => {
+  const error = await failureOf(work)
+  expect(error).toMatchObject({ provider: 'cloudKit' })
+  return error
 }
 
-interface XhrCall { method: string; url: string; body: unknown }
+const failed = async (work: Promise<unknown>): Promise<[string, string][] | undefined> =>
+  (await failure(work)).failures?.map(({ key, error }) => [key, error.code])
 
-interface XhrScript {
-  status?: number
-  /** JSON-stringified and set as `responseText`, for the upload path. */
-  json?: unknown
-  /** Set as `response` with `responseType: 'arraybuffer'`, for the download path. */
-  arrayBuffer?: ArrayBuffer
-  networkError?: boolean
-  timeoutError?: boolean
-}
-
-/**
- * A fake `XMLHttpRequest` good enough for `putAssetBytes`/`fetchAssetBytes`:
- * captures what was sent, settles asynchronously (a microtask, like a real
- * request would), and fires one upload- or download-progress event with the
- * full body size before settling so `onProgress` wiring can be asserted on.
- */
-function makeXhr(script: XhrScript) {
-  const calls: XhrCall[] = []
-
-  const xhrImpl = (): XMLHttpRequest => {
-    const req: {
-      _method?: string
-      _url?: string
-      timeout: number
-      status: number
-      responseText: string
-      response: unknown
-      responseType: string
-      upload: { onprogress: ((e: { lengthComputable: boolean; loaded: number; total: number }) => void) | null }
-      onprogress: ((e: { lengthComputable: boolean; loaded: number; total: number }) => void) | null
-      onload: (() => void) | null
-      onerror: (() => void) | null
-      ontimeout: (() => void) | null
-      open: (method: string, url: string) => void
-      send: (body?: unknown) => void
-    } = {
-      timeout: 0,
-      status: 0,
-      responseText: '',
-      response: undefined,
-      responseType: '',
-      upload: { onprogress: null },
-      onprogress: null,
-      onload: null,
-      onerror: null,
-      ontimeout: null,
-      open(method, url) {
-        req._method = method
-        req._url = url
-      },
-      send(body) {
-        calls.push({ method: req._method ?? '', url: req._url ?? '', body })
-        void Promise.resolve().then(() => {
-          if (script.networkError) {
-            req.onerror?.()
-            return
-          }
-          if (script.timeoutError) {
-            req.ontimeout?.()
-            return
-          }
-
-          req.status = script.status ?? 200
-          if (script.json !== undefined) req.responseText = JSON.stringify(script.json)
-          if (script.arrayBuffer !== undefined) req.response = script.arrayBuffer
-
-          const total = script.arrayBuffer != null
-            ? script.arrayBuffer.byteLength
-            : typeof body === 'object' && body != null && 'length' in (body as { length?: number })
-              ? (body as { length: number }).length
-              : 0
-          req.upload.onprogress?.({ lengthComputable: true, loaded: total, total })
-          req.onprogress?.({ lengthComputable: true, loaded: total, total })
-
-          req.onload?.()
-        })
-      },
+describe('a request', () => {
+  it('is sent as CloudKit documents it', async () => {
+    const { client, requests } = serveCloudKit(undefined, {
+      containerIdentifier: 'iCloud.com.example', environment: 'production', apiToken: 'api+1',
+      getAuthToken: () => 'web/2=',
+    })
+    const url = (path: string): string => 'https://api.apple-cloudkit.com/database/1/iCloud.com.example/production'
+      + `${path}?ckAPIToken=api%2B1&ckWebAuthToken=web%2F2%3D`
+    const [a, b] = [record('a', '1'), record('b', '2')]
+    const [goneA, goneB] = [a, b].map(({ recordName, recordType }) => ({ recordName, recordType }))
+    // Not atomic: one bad record must not discard the other 199.
+    const modify = (operationType: string, ...records: object[]) =>
+      ({ zoneID: ZONE, atomic: false, operations: records.map(r => ({ operationType, record: r })) })
+    // Who that is comes first, and shows that somebody is signed in.
+    expect(await client.isReachable()).toBe(true)
+    expect(requests).toMatchObject([{ method: 'GET', url: url('/public/users/caller'), headers: undefined, body: {} }])
+    client.clearCache()
+    const sent: [Call, string, object][] = [
+      // After that it is asked of the default zone, which every account has.
+      [c => c.isReachable(), '/records/lookup', { records: [{ recordName: 'rncs-availability-probe' }] }],
+      [c => c.getRecord('a'), '/records/lookup', { zoneID: ZONE, records: [{ recordName: 'a' }] }],
+      [c => c.getRecords(['a', 'b']), '/records/lookup',
+        { zoneID: ZONE, records: [{ recordName: 'a' }, { recordName: 'b' }] }],
+      [c => c.saveRecord('a', '1'), '/records/modify', modify('forceUpdate', a)],
+      [c => c.saveRecords([['a', '1'], ['b', '2']]), '/records/modify', modify('forceUpdate', a, b)],
+      // `update` with a tag is what CloudKit refuses when the record has changed since.
+      [c => c.saveRecordIfUnchanged('a', '1', 'tag'), '/records/modify',
+        modify('update', { ...a, recordChangeTag: 'tag' })],
+      [c => c.deleteRecord('a'), '/records/modify', modify('forceDelete', goneA)],
+      [c => c.deleteRecords(['a', 'b']), '/records/modify', modify('forceDelete', goneA, goneB)],
+      // Names only, or every page would bring 200 values along.
+      [c => c.queryRecordNames(), '/records/query',
+        { zoneID: ZONE, query: { recordType: 'KVBlob' }, resultsLimit: 200, desiredKeys: [] }],
+    ]
+    for (const [call, path, body] of sent) {
+      requests.length = 0
+      await call(client)
+      expect(requests).toMatchObject([
+        { method: 'POST', url: url(`/private${path}`), headers: { 'Content-Type': 'application/json' } },
+      ])
+      expect(requests[0].body).toEqual(body)
     }
-    return req as unknown as XMLHttpRequest
+  })
+
+  it('is not sent without an API token or a signed-in user', async () => {
+    await each({
+      'no API token': { config: { apiToken: '' }, code: ErrorCode.CONTAINER_MISCONFIGURED },
+      'nobody signed in': { config: { getAuthToken: () => null }, code: ErrorCode.NOT_SIGNED_IN },
+    }, async ({ config, code }) => {
+      const { client, requests } = serveCloudKit(undefined, config)
+      expect((await failure(client.getRecord('a'))).code).toBe(code)
+      expect(await client.isReachable()).toBe(false)
+      expect(await client.getAccountId()).toBeNull()
+      expect(requests).toEqual([])
+    })
+  })
+
+  it('fails with what CloudKit says, or with what the status says where it says nothing', async () => {
+    /** From something in between, which knows nothing of CloudKit. */
+    const page = (statuses: number[], code: string) =>
+      Object.fromEntries(statuses.map(status => [`HTTP ${status}`, [{ status, text: '<html>' }, { code }] as const]))
+    await each<readonly [CloudKitReply, object]>({
+      'a full account': [{ json: { serverErrorCode: 'QUOTA_EXCEEDED' } }, { code: ErrorCode.QUOTA_EXCEEDED }],
+      'a busy server': [{ status: 503, json: BUSY }, { code: ErrorCode.RATE_LIMITED, retryAfterMs: 7000 }],
+      'one that does not say for how long': [
+        { json: { serverErrorCode: 'TRY_AGAIN_LATER' } }, { code: ErrorCode.RATE_LIMITED, retryAfterMs: undefined },
+      ],
+      'trouble on their side': [{ status: 500, json: { serverErrorCode: 'INTERNAL_ERROR' } },
+        { code: ErrorCode.RATE_LIMITED }],
+      // Rights in the CloudKit Console. Signing in again would change nothing.
+      'no access': [{ json: { serverErrorCode: 'ACCESS_DENIED' } }, { code: ErrorCode.CONTAINER_MISCONFIGURED }],
+      'something new': [{ json: { serverErrorCode: 'NEW', reason: 'who knows' } },
+        { code: ErrorCode.UNKNOWN, serverErrorCode: 'NEW' }],
+      // Neither that the record is not there, nor that it is saved.
+      'an answer cut short': [{ text: '{"records":[{"recordNa' }, { code: ErrorCode.UNKNOWN }],
+      'an odd one': [{ json: 7 }, { code: ErrorCode.UNKNOWN }],
+      ...page([429, 500, 502, 504], ErrorCode.RATE_LIMITED),
+      ...page([400, 404, 501, 505], ErrorCode.UNKNOWN),
+    }, async ([reply, expected]) => {
+      const onAuthExpired = jest.fn()
+      const { client } = serveCloudKit(() => reply, { onAuthExpired })
+      expect(await failure(client.getRecord('a'))).toMatchObject(expected)
+      expect(await failure(client.saveRecord('a', '1'))).toMatchObject(expected)
+      expect(onAuthExpired).not.toHaveBeenCalled()
+    })
+
+    const offline = serveCloudKit(() => {
+      throw new TypeError('Network request failed')
+    })
+    expect(await failure(offline.client.getRecord('a'))).toMatchObject({
+      code: ErrorCode.NETWORK_UNAVAILABLE, cause: { message: 'Network request failed' },
+    })
+  })
+
+  it('is given up and aborted when it takes too long, also when only the end of the answer is missing', async () => {
+    const stalled = (): Promise<never> => new Promise(() => {})
+    for (const [answer, timeoutMs] of [[stalled, undefined], [() => ({ text: stalled }), 5_000]] as const) {
+      const { client, requests } = serveCloudKit(answer, { timeoutMs })
+      const work = failure(client.getRecord('a'))
+      await wait((timeoutMs ?? 30_000) - 1)
+      expect(requests[0].signal?.aborted).toBe(false)
+      await wait(1)
+      expect((await work).code).toBe(ErrorCode.TIMEOUT)
+      expect(requests[0].signal?.aborted).toBe(true)
+    }
+    // Neither is a limit.
+    for (const timeoutMs of [0, Infinity]) {
+      const { client, requests } = serveCloudKit(stalled, { timeoutMs })
+      void client.getRecord('a')
+      await wait(3_600_000)
+      expect(requests[0].signal?.aborted).toBe(false)
+    }
+  })
+
+  it('fails with what is told for its record, and is not sent again', async () => {
+    await each<Call>({
+      getRecord: c => c.getRecord('a'),
+      getRecords: c => c.getRecords(['a']),
+      saveRecord: c => c.saveRecord('a', '1'),
+      saveRecords: c => c.saveRecords([['a', '1']]),
+      saveRecordIfUnchanged: c => c.saveRecordIfUnchanged('a', '1', 'tag'),
+      deleteRecord: c => c.deleteRecord('a'),
+      deleteRecords: c => c.deleteRecords(['a']),
+    }, async (call, name) => {
+      // An error may come without the name of its record.
+      for (const result of [BUSY, { ...BUSY, recordName: undefined }]) {
+        const { client, paths } = serveCloudKit(({ names }) => results(names, result))
+        const error = await failure(call(client))
+        expect(error).toMatchObject({ code: ErrorCode.RATE_LIMITED, serverErrorCode: 'THROTTLED', retryAfterMs: 7000 })
+        expect(error.failures?.map(({ key }) => key)).toEqual(name.endsWith('Records') ? ['a'] : undefined)
+        expect(paths()).toHaveLength(1)
+      }
+      // Nor is it taken for done when nothing is told.
+      for (const json of [{}, { records: [] }]) {
+        const { client, paths } = serveCloudKit(() => ({ json }))
+        expect((await failure(call(client))).code).toBe(ErrorCode.UNKNOWN)
+        expect(paths()).toHaveLength(1)
+      }
+    })
+  })
+})
+
+describe('records', () => {
+  it('that are not there are absent to a read and as good as deleted', async () => {
+    const { client, paths } = serveCloudKit(({ names }) => results(names, { serverErrorCode: 'NOT_FOUND' }))
+    expect(await client.getRecord('a')).toBeNull()
+    expect(await client.getRecordWithMeta('a')).toBeNull()
+    expect(await client.getRecords(['a', 'b'])).toEqual([null, null])
+    await client.deleteRecord('a')
+    await client.deleteRecords(['a', 'b'])
+    // Which says nothing about the zone.
+    expect(paths().filter(path => path.startsWith('/zones'))).toEqual([])
+
+    // To a save that needs one it may, but the zone is there, and the save is not sent twice.
+    const saving = client.saveRecordIfUnchanged('a', '1', 'tag')
+    expect(await failure(saving)).toMatchObject({ serverErrorCode: 'NOT_FOUND' })
+    expect(paths().slice(5)).toEqual(['/records/modify', '/zones/lookup'])
+  })
+
+  it('come with their time and tag, and a conditional save that is refused with the value they have now', async () => {
+    const stored = { ...record('a', 'theirs'), modified: { timestamp: 1_700_000_000_000 }, recordChangeTag: 'tag-9' }
+    const { client } = serveCloudKit(({ path }) => ({
+      json: {
+        records: [path === '/records/lookup'
+          ? stored
+          : { recordName: 'a', serverErrorCode: 'CONFLICT', serverRecord: stored }],
+      },
+    }))
+    const read = { value: 'theirs', modifiedAt: 1_700_000_000_000, recordChangeTag: 'tag-9' }
+    expect(await client.getRecordWithMeta('a')).toEqual(read)
+    expect(await client.getRecordsWithMeta(['a'])).toEqual([read])
+
+    const saves: Call[] = [c => c.saveRecordIfUnchanged('a', 'mine', 'tag-8'), c => c.saveRecord('a', 'mine')]
+    for (const save of saves)
+      expect(await failure(save(client))).toMatchObject({ code: ErrorCode.CONFLICT, serverValue: 'theirs' })
+    Object.assign(stored, { fields: {} })
+    for (const save of saves)
+      expect(await failure(save(client))).toMatchObject({ code: ErrorCode.CONFLICT, serverValue: null })
+  })
+
+  it('are refused before anything is sent when they are too large or not a string', async () => {
+    const { client, requests } = serveCloudKit()
+    // Two bytes each, so this is just what fits.
+    const largest = '\u00e9'.repeat(MIB / 2)
+    await each<(value: string) => Promise<void>>({
+      saveRecord: value => client.saveRecord('a', value),
+      saveRecords: value => client.saveRecords([['fits', 'v'], ['a', value]]),
+      saveRecordIfUnchanged: value => client.saveRecordIfUnchanged('a', value, 'tag'),
+    }, async (save) => {
+      requests.length = 0
+      expect(await failure(save(`${largest}x`))).toMatchObject({
+        code: ErrorCode.PAYLOAD_TOO_LARGE, limitBytes: MIB, actualBytes: MIB + 1,
+      })
+      expect((await failure(save(undefined as unknown as string))).code).toBe(ErrorCode.INVALID_KEY)
+      expect(requests).toEqual([])
+      await save(largest)
+      expect(requests).toHaveLength(1)
+    })
+  })
+
+  it('go in as few requests as their number and size allow', async () => {
+    const { client, requests } = serveCloudKit(({ path, names }) => path === '/records/lookup'
+      // In an order of its own, which CloudKit does not rule out.
+      ? { json: { records: names.map(name => record(name, `value of ${name}`)).reverse() } }
+      : undefined)
+    const sizes = async (call: Call): Promise<number[]> => {
+      requests.length = 0
+      await call(client)
+      return requests.map(({ names }) => names.length)
+    }
+    expect(await client.getRecords(MANY)).toEqual(MANY.map(name => `value of ${name}`))
+    expect(requests.map(({ names }) => names.length)).toEqual([200, 200, 50])
+    expect(await sizes(c => c.saveRecords(MANY.map(name => [name, 'v'])))).toEqual([200, 200, 50])
+    expect(await sizes(c => c.deleteRecords(MANY))).toEqual([200, 200, 50])
+    // At most 2 MiB of values, which two of the largest just are.
+    const largest = 'x'.repeat(MIB)
+    expect(await sizes(c => c.saveRecords([['a', largest], ['b', largest], ['c', 'x']]))).toEqual([2, 1])
+    for (const nothing of [c => c.getRecords([]), c => c.saveRecords([]), c => c.deleteRecords([])] as Call[])
+      expect(await sizes(nothing)).toEqual([])
+  })
+
+  it('that cannot be read are named, each with the reason', async () => {
+    const odd: Record<string, object> = {
+      k1: { recordType: 'Other' },
+      k2: { serverErrorCode: 'NOT_FOUND' },
+      k3: { recordName: undefined, serverErrorCode: 'INTERNAL_ERROR' },
+      k4: { fields: { value: { value: 7 } } },
+    }
+    const { client, requests } = serveCloudKit(({ names }) => ({
+      // Nothing at all about the last one.
+      json: { records: names.filter(name => name !== 'k201').map(name => ({ ...record(name, name), ...odd[name] })) },
+    }))
+    expect(await failed(client.getRecords(MANY.slice(0, 202)))).toEqual([
+      ['k1', ErrorCode.INVALID_KEY], ['k3', ErrorCode.RATE_LIMITED], ['k201', ErrorCode.UNKNOWN],
+    ])
+    expect(requests).toHaveLength(2)
+    expect((await failure(client.getRecord('k1'))).code).toBe(ErrorCode.INVALID_KEY)
+    expect((await failure(client.getRecord('k201'))).code).toBe(ErrorCode.UNKNOWN)
+    // One with something else in it has no value of ours.
+    expect(await client.getRecords(['k0', 'k2', 'k4'])).toEqual(['k0', null, null])
+    expect(await client.getRecordWithMeta('k4')).toBeNull()
+
+    const silent = serveCloudKit(() => ({ json: {} }))
+    expect(await failed(silent.client.getRecords(['a', 'b'])))
+      .toEqual([['a', ErrorCode.UNKNOWN], ['b', ErrorCode.UNKNOWN]])
+  })
+
+  it('that were not written are named, and no others', async () => {
+    const odd: Record<string, object> = {
+      b: { serverErrorCode: 'NOT_FOUND' }, c: { recordName: undefined, serverErrorCode: 'THROTTLED' },
+    }
+    const { client, paths } = serveCloudKit(({ names }) => ({
+      // Nothing at all about the last one.
+      json: { records: names.filter(name => name !== 'd').map(recordName => ({ recordName, ...odd[recordName] })) },
+    }))
+    const [c, d] = [['c', ErrorCode.RATE_LIMITED], ['d', ErrorCode.UNKNOWN]]
+    expect(await failed(client.saveRecords([['a', '1'], ['b', '2'], ['c', '3'], ['d', '4']])))
+      .toEqual([['b', ErrorCode.UNKNOWN], c, d])
+    expect(await failed(client.deleteRecords(['a', 'b', 'c', 'd']))).toEqual([c, d])
+    // Some have been written, so the zone is there.
+    expect(paths()).toEqual(['/records/modify', '/records/modify'])
+
+    // Of several requests, the one that fails is the last to be sent.
+    for (const [failing, keys] of [[0, undefined], [1, MANY.slice(200)]] as const) {
+      const many = serveCloudKit((_, nth) => (nth === failing ? { status: 503, json: BUSY } : undefined))
+      const error = await failure(many.client.saveRecords(MANY.map(name => [name, 'v'])))
+      expect(error).toMatchObject({ code: ErrorCode.RATE_LIMITED, retryAfterMs: 7000 })
+      expect(error.failures?.map(({ key }) => key)).toEqual(keys)
+      expect(many.requests).toHaveLength(failing + 1)
+    }
+  })
+})
+
+describe('the zone of the key-value records', () => {
+  /** How CloudKit may tell that there is none. */
+  const TOLD: Record<string, (names: string[]) => CloudKitReply> = {
+    'for each record': names => (names.length > 0 ? results(names, NO_ZONE) : { status: 404, json: NO_ZONE }),
+    'for the request': () => ({ status: 404, json: NO_ZONE }),
+  }
+  const zone = (fields: object): CloudKitReply => ({ json: { zones: [{ zoneID: ZONE, ...fields }] } })
+
+  /** A user without the zone, until a request for it is answered with `making`. */
+  function withoutZone(tell: (names: string[]) => CloudKitReply, making?: CloudKitReply) {
+    let isMade = false
+    return serveCloudKit(({ path, names }) => {
+      const isMaking = path === '/zones/modify'
+      isMade ||= isMaking
+      if (isMaking) return making
+      return isMade ? undefined : tell(names)
+    })
   }
 
-  return { xhrImpl, calls }
-}
+  it('is not there before the first save, which reads as an empty store', async () => {
+    await each(TOLD, async (tell, told) => {
+      const { client, requests, paths } = withoutZone(tell)
+      expect(await client.getRecord('a')).toBeNull()
+      expect(await client.getRecords(['a', 'b'])).toEqual([null, null])
+      expect(await client.queryRecordNames()).toEqual([])
+      await client.deleteRecord('a')
+      await client.deleteRecords(['a', 'b'])
+      // Not made by looking.
+      expect(paths().filter(path => path.startsWith('/zones'))).toEqual([])
 
-describe('AUTHENTICATION_REQUIRED handling', () => {
-  // The regression this whole client exists to fix. CloudKit answers an expired
-  // token with HTTP 421 and a TOP-LEVEL error dict - there is no `records`
-  // array at all. An implementation that looks for the error inside `records`
-  // (as cryptoc's did) can never see it, so the token is never cleared and every
-  // subsequent read and write silently no-ops forever.
-  it('detects the top-level 421 error dict that has no records array', async () => {
-    const onAuthExpired = jest.fn()
-    const { client } = makeClient(
-      [{
-        status: 421,
-        json: {
-          uuid: 'abc',
-          serverErrorCode: 'AUTHENTICATION_REQUIRED',
-          reason: 'request needs authorization',
-          redirectURL: 'https://idmsa.apple.com/...',
-        },
-      }],
-      { onAuthExpired }
-    )
-
-    await expect(client.getRecord('k')).rejects.toMatchObject({
-      code: ErrorCode.AUTH_EXPIRED,
+      requests.length = 0
+      expect(await client.getRecords(MANY)).toEqual(MANY.map(() => null))
+      await client.deleteRecords(MANY)
+      // Told for the first request of a batch, it holds for the others.
+      expect(requests).toHaveLength(told === 'for the request' ? 2 : 6)
     })
-    expect(onAuthExpired).toHaveBeenCalledTimes(1)
   })
 
-  it('still reports auth failure when the body is unparseable', async () => {
-    const onAuthExpired = jest.fn()
-    const { client } = makeClient([{ status: 401, json: null }], { onAuthExpired })
+  it('is made by the first save, which is then sent again', async () => {
+    const saves: Call[] = [c => c.saveRecord('a', '1'), c => c.saveRecords([['a', '1'], ['b', '2']])]
+    await each(TOLD, async (tell) => {
+      for (const save of saves) {
+        const { client, requests, paths } = withoutZone(tell)
+        await save(client)
+        expect(paths()).toEqual(['/records/modify', '/zones/modify', '/records/modify'])
+        expect(requests[1].body).toEqual({ operations: [{ operationType: 'create', zone: { zoneID: ZONE } }] })
+        expect(requests[2].body).toEqual(requests[0].body)
+        await save(client)
+        expect(paths().slice(3)).toEqual(['/records/modify'])
+      }
+    })
+  })
 
-    await expect(client.getRecord('k')).rejects.toMatchObject({ code: ErrorCode.AUTH_EXPIRED })
-    expect(onAuthExpired).toHaveBeenCalled()
+  it('may be made by another device meanwhile, and what keeps it from being made fails the save', async () => {
+    await each<[CloudKitReply, object | null]>({
+      'made meanwhile, told for the zone': [zone({ serverErrorCode: 'EXISTS' }), null],
+      'made meanwhile, told for the request': [{ status: 409, json: { serverErrorCode: 'EXISTS' } }, null],
+      'a full account': [zone({ serverErrorCode: 'QUOTA_EXCEEDED' }), { code: ErrorCode.QUOTA_EXCEEDED }],
+      'a busy zone': [zone(BUSY), { code: ErrorCode.RATE_LIMITED, retryAfterMs: 7000 }],
+      'a busy server': [{ status: 503, json: BUSY }, { code: ErrorCode.RATE_LIMITED, retryAfterMs: 7000 }],
+    }, async ([making, expected]) => {
+      const { client, paths } = withoutZone(TOLD['for each record'], making)
+      const saving = client.saveRecord('a', '1')
+      if (expected == null) await saving
+      else expect(await failure(saving)).toMatchObject(expected)
+      expect(paths()).toEqual(['/records/modify', '/zones/modify', ...(expected == null ? ['/records/modify'] : [])])
+    })
+
+    // Made, and still not there: that is not tried for ever.
+    const { client, paths } = serveCloudKit(({ path, names }) =>
+      (path === '/zones/modify' ? undefined : results(names, NO_ZONE)))
+    expect(await failure(client.saveRecord('a', '1'))).toMatchObject({
+      code: ErrorCode.CONTAINER_MISCONFIGURED, serverErrorCode: 'ZONE_NOT_FOUND',
+    })
+    expect(paths()).toEqual(['/records/modify', '/zones/modify', '/records/modify'])
+  })
+
+  it('is asked about once per sign-in, when a failure may mean that it is missing', async () => {
+    await each<[fail: (names: string[]) => CloudKitReply, message: string]>({
+      'for each record': [names => results(names, ODD), 'BAD_REQUEST - unexpected'],
+      'for the request': [() => ({ status: 400, json: ODD }), 'BAD_REQUEST - unexpected'],
+      'by the status alone': [() => ({ status: 404, text: '' }), 'HTTP 404'],
+    }, async ([fail, message]) => {
+      const state = { token: 'reads', isMade: false, lookup: zone(NO_ZONE) as CloudKitReply | undefined }
+      const { client, requests, paths } = serveCloudKit(({ path, names }) => {
+        if (path === '/zones/lookup') return state.lookup
+        state.isMade ||= path === '/zones/modify'
+        return state.isMade ? undefined : fail(names)
+      }, { getAuthToken: () => state.token })
+
+      expect(await client.getRecords(['a', 'b'])).toEqual([null, null])
+      expect(paths()).toEqual(['/records/lookup', '/zones/lookup'])
+      expect(requests[1].body).toEqual({ zones: [ZONE] })
+
+      state.token = 'saves'
+      await client.saveRecords([['a', '1'], ['b', '2']])
+      expect(paths().slice(2)).toEqual(['/records/modify', '/zones/lookup', '/zones/modify', '/records/modify'])
+
+      // It is there, or nobody can say: the failure is what it was, and nothing is sent twice.
+      const lookups = { there: undefined, unsaid: { status: 400, json: { ...ODD, reason: 'another' } } }
+      for (const [token, lookup] of Object.entries(lookups)) {
+        Object.assign(state, { token, lookup, isMade: false })
+        requests.length = 0
+        for (const call of [c => c.saveRecord('a', '1'), c => c.getRecord('a')] as Call[])
+          expect((await failure(call(client))).message).toContain(message)
+        expect(paths()).toEqual(['/records/modify', '/zones/lookup', '/records/lookup'])
+      }
+    })
   })
 })
 
-describe('missing records', () => {
-  // The real Web Services code is NOT_FOUND. `UNKNOWN_ITEM` is a CloudKit
-  // *framework* code that never appears over REST, so matching on it
-  // misclassifies every miss as a failure.
-  it('treats NOT_FOUND on lookup as an absent key, not an error', async () => {
-    const { client } = makeClient([
-      { json: { records: [{ recordName: 'k', serverErrorCode: 'NOT_FOUND' }] } },
+describe('listing the keys', () => {
+  const UNINDEXED = { serverErrorCode: 'BAD_REQUEST', reason: 'Field \'recordName\' is not marked queryable' }
+  const named = (...names: string[]): object[] => names.map(recordName => ({ recordName, recordType: 'KVBlob' }))
+  const removed = (recordName: string): object => ({ recordName, deleted: true })
+  /** An answer of the zone's change feed, and an ordinary one. */
+  const feed = (fields: object): CloudKitReply => ({ json: { zones: [{ zoneID: ZONE, ...fields }] } })
+  const page = (records: object[], syncToken = 't1', moreComing = false): CloudKitReply =>
+    feed({ records, syncToken, moreComing })
+  const circling = (): never => {
+    throw new Error('It goes round in circles.')
+  }
+
+  /** A server that refuses the query for want of an index. Each walk through the change feed gets `answers`. */
+  function withoutIndex(answers: CloudKitReply[]) {
+    let asked = 0
+    return serveCloudKit(({ path }) => {
+      if (path === '/records/query') return { status: 400, json: UNINDEXED }
+      if (path !== '/changes/zone') return undefined
+      asked += 1
+      return asked > 20 ? circling() : answers[(asked - 1) % answers.length]
+    })
+  }
+
+  it('goes through the query page by page', async () => {
+    const pages = [
+      { records: [...named('a', 'b'), {}], continuationMarker: 'm1' },
+      { continuationMarker: 'm2' },
+      { records: named('c') },
+    ]
+    const { client, requests } = serveCloudKit((_, nth) => ({ json: pages[nth] }))
+    expect(await client.queryRecordNames()).toEqual(['a', 'b', 'c'])
+    expect(requests.map(({ path, body }) => [path, body.continuationMarker]))
+      .toEqual([['/records/query', undefined], ['/records/query', 'm1'], ['/records/query', 'm2']])
+
+    // Stopping there would leave names out, here as in the change feed below.
+    const first = { json: { records: named('a'), continuationMarker: 'm1' } }
+    await each<CloudKitReply>({ 'the same page again': first, 'no JSON': { text: '<html>' } }, async (second) => {
+      const cut = serveCloudKit((_, nth) => (nth > 5 ? circling() : nth === 0 ? first : second))
+      expect((await failure(cut.client.queryRecordNames())).code).toBe(ErrorCode.UNKNOWN)
+    })
+  })
+
+  it('goes through the change feed of the zone where CloudKit refuses the query', async () => {
+    const other = (recordName: string): object => ({ recordName, recordType: 'Other' })
+    const { client, requests, paths } = withoutIndex([
+      page([...named('a', 'b', 'c'), removed('b'), other('x'), { recordName: 'untyped' }, {}], 't1', true),
+      // A page on which nothing changed.
+      feed({ syncToken: 't2', moreComing: true }),
+      page([removed('a'), other('c'), ...named('d', 'a')], 't3'),
     ])
-    await expect(client.getRecord('k')).resolves.toBeNull()
-  })
-
-  it('treats NOT_FOUND on delete as success - the end state already holds', async () => {
-    const { client } = makeClient([
-      { json: { records: [{ recordName: 'k', serverErrorCode: 'NOT_FOUND' }] } },
+    // One that does not say its type is listed: leaving it out could hide a key.
+    expect(await client.queryRecordNames()).toEqual(['untyped', 'd', 'a'])
+    const asked = { zoneID: ZONE, desiredKeys: [], desiredRecordTypes: ['KVBlob'] }
+    expect(requests.slice(2).map(({ body }) => body)).toEqual([
+      { zones: [asked] }, { zones: [{ ...asked, syncToken: 't1' }] }, { zones: [{ ...asked, syncToken: 't2' }] },
     ])
-    await expect(client.deleteRecord('k')).resolves.toBeUndefined()
-  })
-})
+    const walk = ['/changes/zone', '/changes/zone', '/changes/zone']
+    expect(paths()).toEqual(['/records/query', '/zones/lookup', ...walk])
 
-describe('error mapping', () => {
-  it('maps THROTTLED to a retryable rate-limit error carrying retryAfter', async () => {
-    const { client } = makeClient([
-      { json: { serverErrorCode: 'THROTTLED', reason: 'slow down', retryAfter: 30 } },
-    ])
-    try {
-      await client.getRecord('k')
-      throw new Error('should have rejected')
-    }
-    catch (e) {
-      expect(isCloudSyncError(e)).toBe(true)
-      expect((e as { code: string }).code).toBe(ErrorCode.RATE_LIMITED)
-      expect((e as { retryAfterMs?: number }).retryAfterMs).toBe(30_000)
-    }
+    // The query is not tried again for this type, and for another one it is.
+    requests.length = 0
+    expect(await client.queryRecordNames()).toEqual(['untyped', 'd', 'a'])
+    expect(await client.queryRecordNames('Other')).toEqual(['x', 'untyped', 'c'])
+    expect(paths()).toEqual([...walk, '/records/query', ...walk])
   })
 
-  it('maps QUOTA_EXCEEDED distinctly from a network failure', async () => {
-    const { client } = makeClient([{ json: { serverErrorCode: 'QUOTA_EXCEEDED' } }])
-    await expect(client.getRecord('k')).rejects.toMatchObject({ code: ErrorCode.QUOTA_EXCEEDED })
-  })
-
-  it('reports a fetch rejection as NETWORK_UNAVAILABLE rather than null', async () => {
-    const fetchImpl = (() => Promise.reject(new Error('offline'))) as unknown as typeof fetch
-    const client = new CloudKitRestClient({
-      containerIdentifier: 'iCloud.test',
-      apiToken: 't',
-      environment: 'development',
-      getAuthToken: () => 'web-token',
-      fetchImpl,
+  it('gives nothing where nobody has saved anything', async () => {
+    await each({
+      'no zone, told for the zone': feed(NO_ZONE),
+      'no zone, told for the request': { status: 404, json: NO_ZONE },
+      'a zone the user has deleted': feed({ serverErrorCode: 'USER_DELETED_ZONE' }),
+      'a zone without records': page([]),
+    }, async (answer) => {
+      expect(await withoutIndex([answer]).client.queryRecordNames()).toEqual([])
     })
-    await expect(client.getRecord('k')).rejects.toMatchObject({
-      code: ErrorCode.NETWORK_UNAVAILABLE,
-    })
+    // Record types come into being with their first record, so there is no need to look any further.
+    const { client, paths } = serveCloudKit(({ path }) => path === '/records/query'
+      ? { status: 400, json: { serverErrorCode: 'BAD_REQUEST', reason: 'Did not find record type: KVBlob' } }
+      : undefined)
+    expect(await client.queryRecordNames()).toEqual([])
+    expect(paths()).not.toContain('/changes/zone')
   })
-})
 
-describe('configuration guards', () => {
-  it('says the container is misconfigured when no API token was supplied', async () => {
-    const { client } = makeClient([{ json: {} }])
-    const bad = new CloudKitRestClient({
-      containerIdentifier: 'iCloud.test',
-      apiToken: '',
-      environment: 'development',
-      getAuthToken: () => 'web-token',
-      fetchImpl: () => Promise.resolve({} as Response),
-    })
-    void client
-    await expect(bad.getRecord('k')).rejects.toMatchObject({
-      code: ErrorCode.CONTAINER_MISCONFIGURED,
+  it('names the missing index when the feed answers in an unknown way, and tries the query again later', async () => {
+    await each({
+      'a refusal': { status: 400, json: ODD },
+      'no such address': { status: 404, json: {} },
+      'no zone in it': { json: {} },
+      'records that are no list': feed({ records: {}, syncToken: 't1', moreComing: false }),
+      'no sync token': feed({ records: [], moreComing: false }),
+      'an empty sync token': feed({ records: [], syncToken: '', moreComing: false }),
+      'not whether more is coming': feed({ records: [], syncToken: 't1' }),
+      'a failure of its own': feed({ serverErrorCode: 'NOT_SUPPORTED_BY_ZONE' }),
+      // Stopping there would leave names out, and a migration would copy a part and report success.
+      'the same page again and again': page(named('a'), 'stuck', true),
+    }, async (answer) => {
+      const { client, paths } = withoutIndex([answer])
+      for (let times = 1; times <= 2; times += 1) {
+        const error = await failure(client.queryRecordNames())
+        expect(error).toMatchObject({ code: ErrorCode.CONTAINER_MISCONFIGURED, serverErrorCode: 'BAD_REQUEST' })
+        expect(error.message).toContain('not marked queryable')
+        expect(paths().filter(path => path === '/records/query')).toHaveLength(times)
+      }
     })
   })
 
-  it('says NOT_SIGNED_IN when there is no web auth token', async () => {
-    const { client } = makeClient([{ json: {} }], { authToken: null })
-    await expect(client.getRecord('k')).rejects.toMatchObject({ code: ErrorCode.NOT_SIGNED_IN })
-  })
-})
-
-describe('saveRecord', () => {
-  it('sets atomic explicitly rather than relying on the server default', async () => {
-    const { client, calls } = makeClient([{ json: { records: [{ recordName: 'k' }] } }])
-    await client.saveRecord('k', 'v')
-    expect((calls[0].body as { atomic: boolean }).atomic).toBe(true)
-  })
-
-  it('creates or replaces in a single request', async () => {
-    const { client, calls } = makeClient([{ json: { records: [{ recordName: 'k' }] } }])
-    await client.saveRecord('k', 'v')
-
-    expect(calls).toHaveLength(1)
-    const ops = (calls[0].body as { operations: { operationType: string }[] }).operations
-    expect(ops[0].operationType).toBe('forceUpdate')
-  })
-
-  it('does not repeat a write after a failure it could not classify', async () => {
-    const { client, calls } = makeClient([
-      { json: { serverErrorCode: 'SOMETHING_UNEXPECTED', reason: 'who knows' } },
-    ])
-
-    await expect(client.saveRecord('k', 'v')).rejects.toMatchObject({
-      code: ErrorCode.UNKNOWN,
-      serverErrorCode: 'SOMETHING_UNEXPECTED',
-    })
-    // One call only - no blind second write.
-    expect(calls).toHaveLength(1)
-  })
-
-  it('does not repeat a write after a quota failure', async () => {
-    const { client, calls } = makeClient([{ json: { serverErrorCode: 'QUOTA_EXCEEDED' } }])
-
-    await expect(client.saveRecord('k', 'v')).rejects.toMatchObject({
-      code: ErrorCode.QUOTA_EXCEEDED,
-    })
-    expect(calls).toHaveLength(1)
-  })
-
-  it('rejects an oversized value locally instead of letting the server drop it', async () => {
-    const { client, calls } = makeClient([{ json: { records: [{ recordName: 'k' }] } }])
-    const tooBig = 'x'.repeat(1024 * 1024 + 1)
-
-    await expect(client.saveRecord('k', tooBig)).rejects.toMatchObject({
-      code: ErrorCode.PAYLOAD_TOO_LARGE,
-      limitBytes: 1024 * 1024,
-    })
-    expect(calls).toHaveLength(0)
-  })
-})
-
-describe('byteLength', () => {
-  it('measures UTF-8 bytes, not UTF-16 code units', () => {
-    // A payload that looks short by String.length but is not, which is exactly
-    // how a value slips past a naive size check and fails server-side.
-    expect('café'.length).toBe(4)
-    expect(byteLength('café')).toBe(5)
-    expect(byteLength('日本語')).toBe(9)
-  })
-})
-
-describe('queryRecordNames pagination', () => {
-  // `/records/query` caps a response at 200 records and returns a continuation
-  // marker for the rest. Taking only the first page silently truncated
-  // getAllKeys(), and migrate() is built on getAllKeys() - so a migration
-  // quietly copied part of the data and reported success.
-  it('follows the continuation marker to the end', async () => {
-    const { client, calls } = makeClient([
-      {
-        json: {
-          records: [{ recordName: 'a' }, { recordName: 'b' }],
-          continuationMarker: 'marker-1',
-        },
-      },
-      { json: { records: [{ recordName: 'c' }] } },
-    ])
-
-    await expect(client.queryRecordNames()).resolves.toEqual(['a', 'b', 'c'])
-
-    expect(calls).toHaveLength(2)
-    expect(calls[0].body).toMatchObject({ query: { recordType: 'KVBlob' } })
-    expect(calls[0].body).not.toHaveProperty('continuationMarker')
-    expect(calls[1].body).toMatchObject({ continuationMarker: 'marker-1' })
-  })
-
-  it('stops after a single page when there is no marker', async () => {
-    const { client, calls } = makeClient([{ json: { records: [{ recordName: 'a' }] } }])
-
-    await expect(client.queryRecordNames()).resolves.toEqual(['a'])
-    expect(calls).toHaveLength(1)
-  })
-
-  it('refuses to loop when a server repeats the same marker', async () => {
-    // Defensive: a marker that never advances would otherwise spin forever.
-    const { client, calls } = makeClient([
-      { json: { records: [{ recordName: 'a' }], continuationMarker: 'stuck' } },
-    ])
-
-    await expect(client.queryRecordNames()).resolves.toEqual(['a', 'a'])
-    expect(calls).toHaveLength(2)
-  })
-})
-
-describe('isReachable', () => {
-  it('memoises, so a read does not cost two round trips', async () => {
-    // `isAvailable()` is documented as safe on a render path, and the store
-    // calls it before every provider read. An unmemoised probe doubled the
-    // request count of every getItem on Android and web.
-    const { client, calls } = makeClient([{ json: { records: [] } }])
-
-    await expect(client.isReachable()).resolves.toBe(true)
-    await expect(client.isReachable()).resolves.toBe(true)
-
-    expect(calls).toHaveLength(1)
-  })
-
-  it('reports false when the container cannot be reached, without throwing', async () => {
-    const { client } = makeClient([
-      { status: 421, json: { serverErrorCode: 'AUTHENTICATION_REQUIRED' } },
-    ])
-
-    await expect(client.isReachable()).resolves.toBe(false)
-  })
-})
-
-describe('uploadAsset', () => {
-  const descriptor = { fileChecksum: 'chk', size: '3', receipt: 'rcpt' }
-
-  it('requests an upload URL, POSTs the bytes, then attaches the descriptor to the record', async () => {
-    const { xhrImpl, calls: xhrCalls } = makeXhr({ json: { singleFile: descriptor } })
-    const { client, calls } = makeClient(
-      [
-        { json: { tokens: [{ recordName: 'avatar', fieldName: 'image', url: 'https://upload.example/asset' }] } },
-        { json: { records: [{ recordName: 'avatar' }] } }, // create
+  it('fails with what has nothing to do with the index as what it is', async () => {
+    const busy = { status: 503, json: BUSY }
+    await each<[CloudKitReply[], string]>({
+      'an ended session': [
+        [{ status: 421, json: { serverErrorCode: 'AUTHENTICATION_REQUIRED' } }], ErrorCode.AUTH_EXPIRED,
       ],
-      { xhrImpl }
-    )
-
-    await client.uploadAsset('avatar', 'image', Uint8Array.from([1, 2, 3]))
-
-    expect(calls[0].url).toContain('/assets/upload')
-    expect(calls[0].body).toEqual({ tokens: [{ recordType: 'KVBlob', recordName: 'avatar', fieldName: 'image' }] })
-
-    expect(xhrCalls).toHaveLength(1)
-    expect(xhrCalls[0].url).toBe('https://upload.example/asset')
-    expect(xhrCalls[0].body).toEqual(Uint8Array.from([1, 2, 3]))
-
-    expect(calls[1].url).toContain('/records/modify')
-    const record = (calls[1].body as { operations: { record: { fields: Record<string, { value: unknown }> } }[] })
-      .operations[0].record
-    expect(record.fields.image).toEqual({ value: descriptor })
-    expect(record.fields.image__size).toEqual({ value: 3 })
-  })
-
-  it('rejects an oversized asset locally, without requesting an upload URL', async () => {
-    const { xhrImpl } = makeXhr({ json: { singleFile: descriptor } })
-    const { client, calls } = makeClient([{ json: {} }], { xhrImpl })
-    const tooBig = new Uint8Array(15 * 1024 * 1024 + 1)
-
-    await expect(client.uploadAsset('avatar', 'image', tooBig)).rejects.toMatchObject({
-      code: ErrorCode.PAYLOAD_TOO_LARGE,
-      limitBytes: 15 * 1024 * 1024,
+      'a busy server': [[busy], ErrorCode.RATE_LIMITED],
+      'a busy zone': [[feed({ serverErrorCode: 'ZONE_BUSY' })], ErrorCode.RATE_LIMITED],
+      // Not the names so far.
+      'one on a later page': [[page(named('a'), 't1', true), busy], ErrorCode.RATE_LIMITED],
+    }, async ([answers, code]) => {
+      expect((await failure(withoutIndex(answers).client.queryRecordNames())).code).toBe(code)
     })
-    expect(calls).toHaveLength(0)
+    const { client, paths } = serveCloudKit(() => busy)
+    expect((await failure(client.queryRecordNames())).code).toBe(ErrorCode.RATE_LIMITED)
+    expect(paths()).toEqual(['/records/query'])
   })
 
-  it('reports real upload progress via XMLHttpRequest, not just start/complete', async () => {
-    const { xhrImpl } = makeXhr({ json: { singleFile: descriptor } })
-    const { client } = makeClient(
-      [{ json: { tokens: [{ url: 'https://upload.example/asset' }] } }, { json: { records: [{ recordName: 'a' }] } }],
-      { xhrImpl }
-    )
-
-    const onProgress = jest.fn()
-    await client.uploadAsset('a', 'f', Uint8Array.from([1, 2, 3]), onProgress)
-
-    expect(onProgress).toHaveBeenCalledWith(3, 3)
-  })
-
-  it('classifies a non-2xx upload response the same way post() classifies HTTP failures', async () => {
-    const { xhrImpl } = makeXhr({ status: 429 })
-    const { client } = makeClient([{ json: { tokens: [{ url: 'https://upload.example/asset' }] } }], { xhrImpl })
-
-    await expect(
-      client.uploadAsset('a', 'f', Uint8Array.from([1]))
-    ).rejects.toMatchObject({ code: ErrorCode.RATE_LIMITED })
-  })
-
-  it('reports a dropped connection as NETWORK_UNAVAILABLE', async () => {
-    const { xhrImpl } = makeXhr({ networkError: true })
-    const { client } = makeClient([{ json: { tokens: [{ url: 'https://upload.example/asset' }] } }], { xhrImpl })
-
-    await expect(
-      client.uploadAsset('a', 'f', Uint8Array.from([1]))
-    ).rejects.toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
-  })
-})
-
-describe('fetchAsset', () => {
-  it('downloads the bytes behind a fetched record\'s downloadURL', async () => {
-    const bytes = Uint8Array.from([9, 8, 7])
-    const { xhrImpl, calls: xhrCalls } = makeXhr({ arrayBuffer: bytes.buffer })
-    const { client } = makeClient(
-      [{
-        json: {
-          records: [{
-            recordName: 'avatar',
-            fields: { image: { value: { downloadURL: 'https://download.example/asset' } } },
-          }],
-        },
-      }],
-      { xhrImpl }
-    )
-
-    await expect(client.fetchAsset('avatar', 'image')).resolves.toEqual(bytes)
-    expect(xhrCalls[0].url).toBe('https://download.example/asset')
-    expect(xhrCalls[0].method).toBe('GET')
-  })
-
-  it('resolves null when the record does not exist', async () => {
-    const { client } = makeClient([{ json: { records: [{ recordName: 'avatar', serverErrorCode: 'NOT_FOUND' }] } }])
-
-    await expect(client.fetchAsset('avatar', 'image')).resolves.toBeNull()
-  })
-
-  it('resolves null when the record exists but this field was never uploaded', async () => {
-    const { client } = makeClient([{ json: { records: [{ recordName: 'avatar', fields: {} }] } }])
-
-    await expect(client.fetchAsset('avatar', 'image')).resolves.toBeNull()
-  })
-
-  it('reports real download progress via XMLHttpRequest', async () => {
-    const bytes = Uint8Array.from([1, 2, 3, 4])
-    const { xhrImpl } = makeXhr({ arrayBuffer: bytes.buffer })
-    const { client } = makeClient(
-      [{
-        json: {
-          records: [{ recordName: 'a', fields: { f: { value: { downloadURL: 'https://download.example/x' } } } }],
-        },
-      }],
-      { xhrImpl }
-    )
-
-    const onProgress = jest.fn()
-    await client.fetchAsset('a', 'f', onProgress)
-
-    expect(onProgress).toHaveBeenCalledWith(4, 4)
+  it('starts over in the feed when a later page of the query is refused', async () => {
+    const { client, paths } = serveCloudKit(({ path, body }) => {
+      if (path === '/changes/zone') return page(named('a', 'b', 'c'))
+      if (path !== '/records/query') return undefined
+      return body.continuationMarker == null
+        ? { json: { records: named('a', 'b'), continuationMarker: 'm1' } }
+        : { status: 400, json: ODD }
+    })
+    expect(await client.queryRecordNames()).toEqual(['a', 'b', 'c'])
+    expect(await client.queryRecordNames()).toEqual(['a', 'b', 'c'])
+    // Only a refused first page says that there is no index.
+    expect(paths().filter(path => path === '/records/query')).toHaveLength(4)
   })
 })

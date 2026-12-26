@@ -1,11 +1,14 @@
 import { Platform } from 'react-native'
 
-import { getNativeModule, hasNativeModule, requireNativeModule } from '../internal/nativeModule'
+import {
+  getNativeCloudKitAccount, hasNativeModule, noteCloudKitUser, orNull, readForAccount, requireNativeModule,
+  subscribeAccountEvents,
+} from '../internal/nativeModule'
 import { CloudSyncError, ErrorCode, normalizeError, unsupportedPlatform } from '../errors'
-import { ENCRYPTED_RECORD_PREFIX } from '../internal/cloudKitRest'
+import { ENCRYPTED_RECORD_PREFIX, KV_ZONE } from '../internal/cloudKitRest'
 import { toAccountStatus } from '../internal/enums'
-import { getNativeRecords, throwIfFailed } from '../internal/nativeBatch'
-import type { AccountStatus, CloudProvider } from '../types'
+import { gatherNative, getNativeRecords, throwIfFailed } from '../internal/nativeBatch'
+import type { AccountChangeEvent, AccountStatus, CloudProvider, Unsubscribe } from '../types'
 
 const NAME = 'cloudKitEncrypted' as const
 
@@ -62,6 +65,45 @@ function assertNative(): void {
     )
 }
 
+/** The key-value calls, by the keys the app knows. Those for one key share a request, as they do for `cloudKit`. */
+const calls = gatherNative({
+  getItem: key => orNull(requireNativeModule().ckGetRecord(RECORD_TYPE, toRecordName(key), KV_ZONE, true)),
+  getItemWithMeta: async key =>
+    (await getNativeRecords(RECORD_TYPE, [toRecordName(key)], true, NAME, toKey))[0],
+  setItem: (key, value) =>
+    requireNativeModule().ckSaveRecord(RECORD_TYPE, toRecordName(key), value, KV_ZONE, true),
+  removeItem: async (key) => {
+    await requireNativeModule().ckDeleteRecord(toRecordName(key), KV_ZONE)
+  },
+  multiGet: async keys =>
+    (await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey)).map(r => r?.value ?? null),
+  multiGetWithMeta: keys => getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey),
+  multiSet: async (entries) => {
+    if (entries.length === 0) return
+    throwIfFailed(await requireNativeModule().ckSaveRecords(
+      RECORD_TYPE,
+      entries.map(([key]) => toRecordName(key)),
+      entries.map(([, value]) => value),
+      KV_ZONE,
+      true
+    ), NAME, toKey)
+  },
+  multiRemove: async (keys) => {
+    if (keys.length === 0) return
+    throwIfFailed(await requireNativeModule().ckDeleteRecords(keys.map(toRecordName), KV_ZONE), NAME, toKey)
+  },
+}, NAME)
+
+async function on<T>(call: () => Promise<T>): Promise<T> {
+  assertNative()
+  try {
+    return await call()
+  }
+  catch (e) {
+    throw normalizeError(e, NAME)
+  }
+}
+
 /**
  * CloudKit's own end-to-end encryption, via `CKRecord.encryptedValues`.
  *
@@ -80,7 +122,7 @@ function assertNative(): void {
  *     `codec` if the same data has to be readable off-Apple.
  *   - **Not queryable.** CloudKit cannot index an encrypted field, so no
  *     server-side filtering or sorting on the value. `getAllKeys()` still
- *     works, because it queries record *names*, which are not encrypted.
+ *     works, because it lists record *names*, which are not encrypted.
  *   - **Record names are not encrypted either.** Your keys are visible to
  *     Apple; only values are protected. Do not put anything sensitive in a key.
  *   - **Its own record type** (`EncryptedKVBlob`), so it can coexist with
@@ -115,39 +157,42 @@ export const cloudKitEncrypted: CloudProvider = {
   getAccountStatus: async (): Promise<AccountStatus> => {
     if (!isNative()) return 'couldNotDetermine'
     try {
-      const m = getNativeModule()
-      if (m == null) return 'couldNotDetermine'
-      return toAccountStatus(await m.getAccountStatus())
+      return toAccountStatus(await requireNativeModule().getAccountStatus())
     }
     catch (e) {
       throw normalizeError(e, NAME)
     }
   },
 
-  getItem: async (key: string) => {
-    assertNative()
-    try {
-      return await requireNativeModule().ckGetRecord(RECORD_TYPE, toRecordName(key), null, true)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
+  getItem: key => on(() => calls.getItem(key)),
+  /** The value with the time the server last changed it. */
+  getItemWithMeta: key => on(() => calls.getItemWithMeta(key)),
+  setItem: (key, value) => on(() => calls.setItem(key, value)),
+  removeItem: key => on(() => calls.removeItem(key)),
+  multiGet: keys => on(() => calls.multiGet(keys)),
+  multiGetWithMeta: keys => on(() => calls.multiGetWithMeta(keys)),
+  multiSet: entries => on(() => calls.multiSet(entries)),
+  multiRemove: keys => on(() => calls.multiRemove(keys)),
 
-  setItem: async (key: string, value: string) => {
-    assertNative()
-    try {
-      await requireNativeModule().ckSaveRecord(RECORD_TYPE, toRecordName(key), value, null, true)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
+  /**
+   * Record names, which CloudKit does not encrypt - so listing works even
+   * though the values cannot be queried.
+   */
+  getAllKeys: () => on(async () => {
+    const names = await readForAccount(() => requireNativeModule().ckListRecordNames(RECORD_TYPE, KV_ZONE), NAME)
+    // Only prefixed names are this provider's keys. An unprefixed record of
+    // this type predates the prefix and is not readable through it, so it is
+    // not listed as though it were.
+    return names
+      .filter(n => n.startsWith(ENCRYPTED_RECORD_PREFIX))
+      .map(toKey)
+  }),
 
-  removeItem: async (key: string) => {
-    assertNative()
+  /** Which iCloud user is signed in, as `cloudKit` tells it. */
+  getAccountId: async () => {
+    if (!isNative()) return null
     try {
-      await requireNativeModule().ckDeleteRecord(toRecordName(key), null)
+      return await getNativeCloudKitAccount()
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -155,93 +200,15 @@ export const cloudKitEncrypted: CloudProvider = {
   },
 
   /**
-   * Record names, which CloudKit does not encrypt - so listing works even
-   * though the values cannot be queried.
+   * The same iCloud account as `cloudKit`, so the same events. Absent where
+   * there is no native module to report them.
    */
-  getAllKeys: async () => {
-    assertNative()
-    try {
-      const names = await requireNativeModule().ckQueryRecordNames(RECORD_TYPE, null)
-      // Only prefixed names are this provider's keys. An unprefixed record of
-      // this type predates the prefix and is not readable through it, so it is
-      // not listed as though it were.
-      return names
-        .filter(n => n.startsWith(ENCRYPTED_RECORD_PREFIX))
-        .map(toKey)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
+  get onAccountChange(): CloudProvider['onAccountChange'] {
+    return isNative() ? onNativeAccountChange : undefined
   },
+}
 
-  /** Which iCloud user is signed in. */
-  getAccountId: async () => {
-    if (!isNative()) return null
-    try {
-      return await requireNativeModule().ckGetUserId()
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  /** The value with the time the server last changed it. */
-  getItemWithMeta: async (key: string) => {
-    assertNative()
-    try {
-      return (await getNativeRecords(RECORD_TYPE, [toRecordName(key)], true, NAME, toKey))[0]
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  multiGet: async (keys: string[]) => {
-    assertNative()
-    try {
-      return (await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey))
-        .map(r => r?.value ?? null)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  multiGetWithMeta: async (keys: string[]) => {
-    assertNative()
-    try {
-      return await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  multiSet: async (entries: [string, string][]) => {
-    assertNative()
-    try {
-      if (entries.length === 0) return
-      throwIfFailed(await requireNativeModule().ckSaveRecords(
-        RECORD_TYPE,
-        entries.map(([key]) => toRecordName(key)),
-        entries.map(([, value]) => value),
-        null,
-        true
-      ), NAME, toKey)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  multiRemove: async (keys: string[]) => {
-    assertNative()
-    try {
-      if (keys.length === 0) return
-      throwIfFailed(await requireNativeModule().ckDeleteRecords(keys.map(toRecordName), null), NAME, toKey)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
+function onNativeAccountChange(listener: (e: AccountChangeEvent) => void): Unsubscribe {
+  noteCloudKitUser()
+  return subscribeAccountEvents('cloudKit', NAME, listener)
 }

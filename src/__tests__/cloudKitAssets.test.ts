@@ -1,275 +1,373 @@
-import { assets } from '../providers/cloudKit'
 import { configureCloudKit, configureGoogleDriveFiles, __resetConfig } from '../config'
+import { type CloudSyncError, ErrorCode } from '../errors'
 import { base64ToBytes, bytesToBase64 } from '../internal/base64'
-import { ErrorCode } from '../errors'
-import type { GoogleDriveFileAdapter } from '../internal/googleDriveRest'
+import type { CloudKitRestConfig } from '../internal/cloudKitRest'
+import { assets, cloudKit } from '../providers/cloudKit'
+import {
+  bytesOf, type CloudKitReply, type CloudKitRequest, each, native, onOwnClock, serveCloudKit, textOf, wait,
+} from './fakes'
 
-interface Harness {
-  setPlatform: (os: string) => void
-  reset: () => void
+/**
+ * Assets where CloudKit is not native: their records are found and written like
+ * others, and their bytes go to and come from a host of their own.
+ */
+
+onOwnClock()
+
+const MIB = 1024 * 1024
+const AVATAR = { recordName: 'avatar', fieldName: 'image' }
+const SAVED = { ...AVATAR, fileUri: '/a.png' }
+const FETCHED = { ...AVATAR, destinationUri: '/b.png' }
+const BYTES = { 'Content-Type': 'application/octet-stream' }
+/** What the host says of the bytes it got, which goes on the record. */
+const DESCRIPTOR = { fileChecksum: 'c', size: 3, receipt: 'r' }
+
+type Progress = (e: { lengthComputable: boolean; loaded: number; total: number }) => void
+
+/** A transfer to or from the host. The test plays the host. */
+class Transfer {
+  method = ''
+  url = ''
+  headers: Record<string, string> = {}
+  body?: Uint8Array
+  status = 0
+  responseType = ''
+  responseText = ''
+  response?: ArrayBufferLike
+  upload: { onprogress?: Progress } = {}
+  onprogress?: Progress
+  onload?: () => void
+  onerror?: () => void
+  ontimeout?: () => void
+  abort = jest.fn()
+
+  constructor(private readonly onSend: (transfer: Transfer) => void) {}
+
+  open(method: string, url: string): void {
+    Object.assign(this, { method, url })
+  }
+
+  setRequestHeader(name: string, value: string): void {
+    this.headers[name] = value
+  }
+
+  /** React Native on Android refuses bytes that do not say what they are. */
+  send(body?: Uint8Array): void {
+    this.body = body
+    if (body != null && this.headers['Content-Type'] == null) this.onerror?.()
+    else this.onSend(this)
+  }
+
+  /** So many bytes are through, of how many is not always known. */
+  move(loaded: number, total?: number): void {
+    const report = this.method === 'POST' ? this.upload.onprogress : this.onprogress
+    report?.({ lengthComputable: total != null, loaded, total: total ?? 0 })
+  }
+
+  end(answer: { status?: number; responseText?: string; response?: ArrayBufferLike } = {}): void {
+    Object.assign(this, { status: 200, ...answer })
+    this.onload?.()
+  }
 }
 
-const harness = (globalThis as unknown as { __RNCloudSync: Harness }).__RNCloudSync
+const globals = globalThis as { XMLHttpRequest?: unknown }
+
+/** An Android phone with a file of three bytes, and a user whose record has an asset. */
+function setUp(
+  host: (transfer: Transfer) => void,
+  answer: (request: CloudKitRequest) => CloudKitReply | undefined = () => undefined,
+  config: Partial<CloudKitRestConfig> = {}
+) {
+  native.setPlatform('android')
+  const transfers: Transfer[] = []
+  globals.XMLHttpRequest = function XMLHttpRequest() {
+    const transfer = new Transfer(host)
+    transfers.push(transfer)
+    return transfer
+  }
+  const image = { value: { downloadURL: 'https://download.example/${f}?key=1' } }
+  const server = serveCloudKit(request => answer(request) ?? (request.path === '/records/lookup'
+    ? { json: { records: [{ recordName: 'avatar', fields: { image } }] } }
+    : undefined), config)
+  configureCloudKit(server.config)
+
+  const files = new Map([['/a.png', bytesOf('abc')]])
+  /** The size of each piece that was written. */
+  const pieces: number[] = []
+  const adapter = {
+    statSize: (uri: string) => Promise.resolve(files.get(uri)!.length),
+    readChunk: (uri: string, position: number, length: number) =>
+      Promise.resolve(bytesToBase64(files.get(uri)!.subarray(position, position + length))),
+    writeChunk: (uri: string, base64: string) => {
+      files.delete(uri)
+      return adapter.appendChunk(uri, base64)
+    },
+    appendChunk: (uri: string, base64: string) => {
+      const piece = base64ToBytes(base64)
+      pieces.push(piece.length)
+      files.set(uri, Uint8Array.from(Buffer.concat([files.get(uri) ?? bytesOf(''), piece])))
+      return Promise.resolve()
+    },
+  }
+  configureGoogleDriveFiles(adapter)
+  return { ...server, transfers, files, pieces, adapter }
+}
+
+const outcome = (work: Promise<unknown>): Promise<unknown> => work.then(() => 'done', (e: CloudSyncError) => e)
+const uploaded = (transfer: Transfer): void =>
+  transfer.end({ responseText: JSON.stringify({ singleFile: DESCRIPTOR }) })
+const progress = (bytesTransferred: number, bytesTotal: number): object => ({ ...AVATAR, bytesTransferred, bytesTotal })
 
 afterEach(() => {
-  harness.reset()
+  delete globals.XMLHttpRequest
+  native.reset()
   __resetConfig()
 })
 
-describe('cloudKitAssets on Android/web, CloudKit not configured', () => {
-  beforeEach(() => harness.setPlatform('android'))
-
-  // The asset API used to be flatly native-only. Now that CloudKit Web
-  // Services can serve it too, an unconfigured client should say so
-  // specifically (naming configureCloudKit), the same way every other REST
-  // operation on this provider already does - not a blanket "not supported".
-  it('rejects save with ERR_CONTAINER_MISCONFIGURED, naming configureCloudKit', async () => {
-    await expect(
-      assets.save({ recordName: 'a', fieldName: 'image', fileUri: '/tmp/a.png' })
-    ).rejects.toMatchObject({ code: ErrorCode.CONTAINER_MISCONFIGURED })
-    await expect(
-      assets.save({ recordName: 'a', fieldName: 'image', fileUri: '/tmp/a.png' })
-    ).rejects.toThrow(/configureCloudKit/)
+it('an asset is uploaded and then put on its record, with its size for the progress of a download', async () => {
+  const { requests, transfers } = setUp((transfer) => {
+    transfer.move(1, 3)
+    transfer.move(2)
+    uploaded(transfer)
   })
+  const seen: unknown[] = []
+  const unsubscribe = assets.onProgress(e => seen.push(e))
+  await assets.save(SAVED)
+  unsubscribe()
+  await assets.save({ ...SAVED, recordType: 'Photo' })
 
-  it('rejects fetch with ERR_CONTAINER_MISCONFIGURED', async () => {
-    await expect(
-      assets.fetch({ recordName: 'a', fieldName: 'image', destinationUri: '/tmp/a.png' })
-    ).rejects.toMatchObject({ code: ErrorCode.CONTAINER_MISCONFIGURED })
-  })
-
-  it('onProgress still returns a working unsubscribe', () => {
-    const unsubscribe = assets.onProgress(() => undefined)
-    expect(typeof unsubscribe).toBe('function')
-    expect(() => unsubscribe()).not.toThrow()
-  })
+  expect(seen).toEqual([progress(1, 3), progress(3, 3)])
+  expect(transfers).toMatchObject([1, 2].map(() =>
+    ({ method: 'POST', url: 'https://upload.example/asset', body: bytesOf('abc'), headers: BYTES })))
+  const record = { recordName: 'avatar', fields: { image: { value: DESCRIPTOR }, image__size: { value: 3 } } }
+  // In the default zone, not in that of the key-value records.
+  expect(requests.map(({ path, body }) => [path, body])).toEqual(['KVBlob', 'Photo'].flatMap(recordType => [
+    ['/assets/upload', { tokens: [{ recordType, ...AVATAR }] }],
+    ['/records/modify', {
+      atomic: true, operations: [{ operationType: 'forceUpdate', record: { recordType, ...record } }],
+    }],
+  ]))
 })
 
-describe('cloudKitAssets on Android/web - limits that stay native-only', () => {
-  beforeEach(() => {
-    harness.setPlatform('android')
-    configureCloudKit({
-      containerIdentifier: 'iCloud.test',
-      apiToken: 't',
-      environment: 'development',
-      getAuthToken: () => 'web-token',
+it('an asset is downloaded to the file asked for, in pieces of at most 4 MiB', async () => {
+  for (const expected of [[3], [4 * MIB], [4 * MIB, 4 * MIB, 5]]) {
+    const size = expected.reduce((a, b) => a + b)
+    const bytes = new Uint8Array(size)
+    for (let i = 0; i < size; i += 997) bytes[i] = i % 251
+    const { requests, transfers, files, pieces } = setUp((transfer) => {
+      transfer.move(1, size)
+      transfer.move(2)
+      transfer.end({ response: bytes.buffer })
     })
-  })
+    const seen: unknown[] = []
+    const unsubscribe = assets.onProgress(e => seen.push(e))
+    expect(await assets.fetch(FETCHED)).toBe('/b.png')
+    unsubscribe()
 
-  it('rejects a custom zone with ERR_UNSUPPORTED_PLATFORM - the REST client has no zone support at all', async () => {
-    await expect(
-      assets.save({ recordName: 'a', fieldName: 'image', fileUri: '/tmp/a.png', zoneName: 'Exports' })
-    ).rejects.toMatchObject({ code: ErrorCode.UNSUPPORTED_PLATFORM })
-
-    await expect(
-      assets.fetch({ recordName: 'a', fieldName: 'image', zoneName: 'Exports', destinationUri: '/tmp/a.png' })
-    ).rejects.toMatchObject({ code: ErrorCode.UNSUPPORTED_PLATFORM })
-  })
-
-  it('rejects fetch without destinationUri - there is no native temp directory to fall back to', async () => {
-    await expect(
-      assets.fetch({ recordName: 'a', fieldName: 'image' })
-    ).rejects.toMatchObject({ code: ErrorCode.UNSUPPORTED_PLATFORM })
-  })
-
-  it('cancel still resolves false rather than throwing - a known gap, not a broken promise', async () => {
-    await expect(assets.cancel({ recordName: 'a', fieldName: 'image' })).resolves.toBe(false)
-  })
-})
-
-/** An in-memory filesystem, exercising real base64 round-tripping end to end. */
-function memoryAdapter(): GoogleDriveFileAdapter {
-  const files = new Map<string, Uint8Array>()
-  return {
-    statSize: uri => Promise.resolve(files.get(uri)?.length ?? 0),
-    readChunk: (uri, position, length) => {
-      const bytes = files.get(uri) ?? new Uint8Array(0)
-      return Promise.resolve(bytesToBase64(bytes.slice(position, position + length)))
-    },
-    writeChunk: (uri, base64) => {
-      files.set(uri, base64ToBytes(base64))
-      return Promise.resolve()
-    },
-    appendChunk: (uri, base64) => {
-      const existing = files.get(uri) ?? new Uint8Array(0)
-      const added = base64ToBytes(base64)
-      const combined = new Uint8Array(existing.length + added.length)
-      combined.set(existing)
-      combined.set(added, existing.length)
-      files.set(uri, combined)
-      return Promise.resolve()
-    },
+    expect(requests.map(({ path, body }) => [path, body]))
+      .toEqual([['/records/lookup', { records: [{ recordName: 'avatar' }] }]])
+    // CloudKit leaves the name of the file to fill in.
+    expect(transfers).toMatchObject([
+      { method: 'GET', url: 'https://download.example/image?key=1', responseType: 'arraybuffer' },
+    ])
+    expect(seen).toEqual([progress(1, size), progress(size, size)])
+    expect(pieces).toEqual(expected)
+    expect(Buffer.compare(files.get('/b.png')!, bytes)).toBe(0)
   }
-}
-
-describe('cloudKitAssets on Android/web without a configured file adapter', () => {
-  beforeEach(() => {
-    harness.setPlatform('android')
-    configureCloudKit({
-      containerIdentifier: 'iCloud.test',
-      apiToken: 't',
-      environment: 'development',
-      getAuthToken: () => 'web-token',
-    })
-  })
-
-  it('rejects save, naming configureGoogleDriveFiles as the fix', async () => {
-    await expect(
-      assets.save({ recordName: 'a', fieldName: 'image', fileUri: '/tmp/a.png' })
-    ).rejects.toMatchObject({ code: ErrorCode.CONTAINER_MISCONFIGURED })
-    await expect(
-      assets.save({ recordName: 'a', fieldName: 'image', fileUri: '/tmp/a.png' })
-    ).rejects.toThrow(/configureGoogleDriveFiles/)
-  })
 })
 
-describe('cloudKitAssets over REST (Android/web)', () => {
-  function setUp(fetchResponses: unknown[], xhrScript: {
-    status?: number
-    json?: unknown
-    arrayBuffer?: ArrayBuffer
-    networkError?: boolean
-  }) {
-    harness.setPlatform('android')
-    const adapter = memoryAdapter()
+it('an asset is written to no file when somebody else has signed in by the time it is here', async () => {
+  const app = { token: 'a' }
+  const { files } = setUp((transfer) => {
+    app.token = 'b'
+    transfer.end({ response: bytesOf('of a').buffer })
+  }, undefined, { getAuthToken: () => app.token })
+  expect(await outcome(assets.fetch(FETCHED))).toMatchObject({ code: ErrorCode.CANCELLED })
+  expect([...files.keys()]).toEqual(['/a.png'])
+})
 
-    let i = 0
-    const fetchImpl = (() => {
-      const r = fetchResponses[Math.min(i, fetchResponses.length - 1)] as { status?: number; json?: unknown }
-      i += 1
-      const status = r.status ?? 200
-      return Promise.resolve({
-        ok: status >= 200 && status < 300,
-        status,
-        json: () => Promise.resolve(r.json ?? {}),
-        text: () => Promise.resolve(JSON.stringify(r.json ?? {})),
-        headers: new Headers(),
-      } as unknown as Response)
-    }) as unknown as typeof fetch
+it('only a whole file is uploaded, however little of it the app reads at a time', async () => {
+  const { transfers, requests, files, adapter } = setUp(uploaded)
+  files.set('/a.png', bytesOf('0123456'))
+  const { readChunk } = adapter
+  adapter.readChunk = (uri, position, length) => readChunk(uri, position, Math.min(length, 3))
+  await assets.save(SAVED)
+  expect(transfers.map(({ body }) => textOf(body!))).toEqual(['0123456'])
 
-    const xhrImpl = (): XMLHttpRequest => {
-      const req: {
-        status: number
-        responseText: string
-        response: unknown
-        responseType: string
-        timeout: number
-        upload: { onprogress: ((e: { lengthComputable: boolean; loaded: number; total: number }) => void) | null }
-        onprogress: ((e: { lengthComputable: boolean; loaded: number; total: number }) => void) | null
-        onload: (() => void) | null
-        onerror: (() => void) | null
-        ontimeout: (() => void) | null
-        open: (method: string, url: string) => void
-        send: (body?: unknown) => void
-      } = {
-        status: 0,
-        responseText: '',
-        response: undefined,
-        responseType: '',
-        timeout: 0,
-        upload: { onprogress: null },
-        onprogress: null,
-        onload: null,
-        onerror: null,
-        ontimeout: null,
-        open: () => undefined,
-        send(body) {
-          void Promise.resolve().then(() => {
-            if (xhrScript.networkError) {
-              req.onerror?.()
-              return
-            }
-            req.status = xhrScript.status ?? 200
-            if (xhrScript.json !== undefined) req.responseText = JSON.stringify(xhrScript.json)
-            if (xhrScript.arrayBuffer !== undefined) req.response = xhrScript.arrayBuffer
-            const total = xhrScript.arrayBuffer != null
-              ? xhrScript.arrayBuffer.byteLength
-              : (body as { length?: number } | undefined)?.length ?? 0
-            req.upload.onprogress?.({ lengthComputable: true, loaded: total, total })
-            req.onprogress?.({ lengthComputable: true, loaded: total, total })
-            req.onload?.()
-          })
-        },
+  // It has got shorter since it was measured, or was not there to be measured.
+  requests.length = 0
+  for (const size of [8, undefined]) {
+    adapter.statSize = () => Promise.resolve(size!)
+    expect(await outcome(assets.save(SAVED))).toMatchObject({ code: ErrorCode.UNKNOWN, provider: 'cloudKit' })
+  }
+  expect(requests).toEqual([])
+})
+
+it('an asset that is not there is null, and one on a record of another type is refused unless named', async () => {
+  const image = { value: { downloadURL: 'https://download.example/a' } }
+  const photo = { recordName: 'avatar', recordType: 'Photo', fields: { image } }
+  await each<[record: object, expected: string | null]>({
+    'no record': [{ recordName: 'avatar', serverErrorCode: 'NOT_FOUND' }, null],
+    'no such field': [{ recordName: 'avatar', fields: { other: { value: DESCRIPTOR } } }, null],
+    'no address': [{ recordName: 'avatar', fields: { image: { value: DESCRIPTOR } } }, null],
+    'an odd address': [{ recordName: 'avatar', fields: { image: { value: { downloadURL: 1 } } } }, null],
+    'another type': [photo, ErrorCode.INVALID_KEY],
+  }, async ([record, expected]) => {
+    const { transfers, files } = setUp(() => {}, () => ({ json: { records: [record] } }))
+    expect(await assets.fetch(FETCHED).catch((e: CloudSyncError) => e.code)).toBe(expected)
+    expect(transfers).toEqual([])
+    expect([...files.keys()]).toEqual(['/a.png'])
+  })
+  setUp(transfer => transfer.end({ response: new ArrayBuffer(1) }), () => ({ json: { records: [photo] } }))
+  expect(await assets.fetch({ ...FETCHED, recordType: 'Photo' })).toBe('/b.png')
+})
+
+it('a transfer that fails says how, writes nothing, and has nothing to do with the sign-in', async () => {
+  const isPassing = (status: number): boolean => [429, 500, 502, 503, 504].includes(status)
+  const statuses = [0, 300, 401, 404, 421, 429, 500, 501, 502, 503, 504, 505]
+  await each<[(transfer: Transfer) => void, object]>({
+    ...Object.fromEntries(statuses.map(status => [`HTTP ${status}`, [
+      (transfer: Transfer) => transfer.end({ status }),
+      { code: isPassing(status) ? ErrorCode.RATE_LIMITED : ErrorCode.UNKNOWN, serverErrorCode: `HTTP_${status}` },
+    ]])),
+    'no connection': [transfer => transfer.onerror?.(), { code: ErrorCode.NETWORK_UNAVAILABLE }],
+  }, async ([host, expected]) => {
+    const onAuthExpired = jest.fn()
+    const { paths, files } = setUp(host, undefined, { onAuthExpired })
+    expect(await outcome(assets.save(SAVED))).toMatchObject(expected)
+    expect(await outcome(assets.fetch(FETCHED))).toMatchObject(expected)
+    expect(paths()).toEqual(['/assets/upload', '/records/lookup'])
+    expect([...files.keys()]).toEqual(['/a.png'])
+    expect(onAuthExpired).not.toHaveBeenCalled()
+    expect(await cloudKit.isAvailable()).toBe(true)
+  })
+
+  // The host may answer well and still not say what has become of the bytes, or CloudKit not say where they go.
+  for (const responseText of ['', '{}']) {
+    const { paths } = setUp(transfer => transfer.end({ responseText }))
+    expect(await outcome(assets.save(SAVED))).toMatchObject({ code: ErrorCode.UNKNOWN })
+    expect(paths()).toEqual(['/assets/upload'])
+  }
+  const { transfers } = setUp(uploaded, () => ({ json: { tokens: [] } }))
+  expect(await outcome(assets.save(SAVED))).toMatchObject({ code: ErrorCode.UNKNOWN })
+  expect(transfers).toEqual([])
+})
+
+it('a transfer is given up when nothing moves for thirty seconds, however long it takes otherwise', async () => {
+  await each<() => Promise<unknown>>({
+    upload: () => assets.save(SAVED),
+    download: () => assets.fetch(FETCHED),
+  }, async (start) => {
+    const { transfers } = setUp(() => {})
+    for (const moves of [0, 5]) {
+      const stalled = outcome(start())
+      for (let loaded = 0; loaded < moves; loaded += 1) {
+        await wait(29_999)
+        transfers.at(-1)!.move(loaded)
       }
-      return req as unknown as XMLHttpRequest
+      await wait(29_999)
+      expect(transfers.at(-1)!.abort).not.toHaveBeenCalled()
+      await wait(1)
+      expect(await stalled).toMatchObject({ code: ErrorCode.TIMEOUT })
+      expect(transfers.at(-1)!.abort).toHaveBeenCalledTimes(1)
     }
+    const ends: [(transfer: Transfer) => void, string][] = [
+      // The system may say so first.
+      [transfer => transfer.ontimeout?.(), ErrorCode.TIMEOUT],
+      [transfer => transfer.onerror?.(), ErrorCode.NETWORK_UNAVAILABLE],
+      [transfer => transfer.end({ status: 404 }), ErrorCode.UNKNOWN],
+    ]
+    for (const [end, code] of ends) {
+      const ended = outcome(start())
+      await wait(0)
+      end(transfers.at(-1)!)
+      expect(await ended).toMatchObject({ code })
+    }
+    // Nothing is left to run out after the end.
+    expect(jest.getTimerCount()).toBe(0)
 
-    configureCloudKit({
-      containerIdentifier: 'iCloud.test',
-      apiToken: 't',
-      environment: 'development',
-      getAuthToken: () => 'web-token',
-      fetchImpl,
-      xhrImpl,
-    })
-    configureGoogleDriveFiles(adapter)
-    return { adapter }
+    // Neither is a limit.
+    for (const timeoutMs of [0, Infinity]) {
+      const patient = setUp(() => {}, undefined, { timeoutMs })
+      const ended = outcome(start())
+      await wait(3_600_000)
+      const [transfer] = patient.transfers
+      expect(transfer.abort).not.toHaveBeenCalled()
+      transfer.onerror?.()
+      expect(await ended).toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
+    }
+  })
+})
+
+it('a file of more than 15 MiB is refused before anything is sent', async () => {
+  const { client, requests, files } = setUp(uploaded)
+  const upload = (size: number): Promise<void> => client.uploadAsset('avatar', 'image', new Uint8Array(size))
+  const save = (size: number): Promise<void> => {
+    files.set('/a.png', new Uint8Array(size))
+    return assets.save(SAVED)
   }
-
-  it('save reads the file through the adapter, uploads it, and reports progress via onProgress', async () => {
-    const { adapter } = setUp(
-      [
-        { json: { tokens: [{ url: 'https://upload.example/asset' }] } },
-        { json: { records: [{ recordName: 'avatar' }] } },
-      ],
-      { json: { singleFile: { fileChecksum: 'c', size: '3', receipt: 'r' } } }
-    )
-    await adapter.writeChunk('/tmp/a.png', bytesToBase64(Uint8Array.from([1, 2, 3])))
-
-    const onProgress = jest.fn()
-    const unsubscribe = assets.onProgress(onProgress)
-    try {
-      await assets.save({ recordName: 'avatar', fieldName: 'image', fileUri: '/tmp/a.png' })
-    }
-    finally {
-      unsubscribe()
-    }
-
-    expect(onProgress).toHaveBeenCalledWith({
-      recordName: 'avatar', fieldName: 'image', bytesTransferred: 3, bytesTotal: 3,
+  for (const send of [upload, save]) {
+    requests.length = 0
+    expect(await outcome(send(15 * MIB + 1))).toMatchObject({
+      code: ErrorCode.PAYLOAD_TOO_LARGE, limitBytes: 15 * MIB, actualBytes: 15 * MIB + 1,
     })
-  })
+    expect(requests).toEqual([])
+    await send(15 * MIB)
+    expect(requests).toHaveLength(2)
+  }
+})
 
-  it('fetch downloads through the adapter and resolves the destination path', async () => {
-    setUp(
-      [{
-        json: {
-          records: [{
-            recordName: 'avatar',
-            fields: { image: { value: { downloadURL: 'https://download.example/asset' } } },
-          }],
-        },
-      }],
-      { arrayBuffer: Uint8Array.from([9, 8, 7]).buffer }
-    )
+it('a record is deleted from where the assets are, and one that is not there is as good as deleted', async () => {
+  const result = { serverErrorCode: undefined as string | undefined }
+  const { requests } = setUp(() => {}, ({ names }) =>
+    ({ json: { records: names.map(recordName => ({ recordName, ...result })) } }))
+  await assets.remove({ recordName: 'avatar' })
+  await assets.remove({ recordName: 'avatar', recordType: 'Photo' })
+  expect(requests.map(({ path, body }) => [path, body])).toEqual(['KVBlob', 'Photo'].map(recordType => [
+    '/records/modify',
+    { atomic: true, operations: [{ operationType: 'forceDelete', record: { recordType, recordName: 'avatar' } }] },
+  ]))
+  result.serverErrorCode = 'NOT_FOUND'
+  await assets.remove({ recordName: 'avatar' })
+  result.serverErrorCode = 'ACCESS_DENIED'
+  expect(await outcome(assets.remove({ recordName: 'avatar' })))
+    .toMatchObject({ code: ErrorCode.CONTAINER_MISCONFIGURED, serverErrorCode: 'ACCESS_DENIED' })
+})
 
-    const path = await assets.fetch({
-      recordName: 'avatar', fieldName: 'image', destinationUri: '/tmp/restored.png',
-    })
+it('what is missing or only works natively is refused before anything is sent', async () => {
+  const { config, requests } = setUp(() => {})
+  const zoneName = 'Photos'
+  const refused = async (...calls: (() => Promise<unknown>)[]): Promise<unknown[]> => {
+    const errors = await Promise.all(calls.map(call => outcome(call())))
+    return errors.map(e => (e as CloudSyncError).code)
+  }
+  const secret = { ...SAVED, ...FETCHED, recordName: 'rncs-enc.secret' }
+  const secrets = [() => assets.save(secret), () => assets.fetch(secret), () => assets.remove(secret)]
+  const { INVALID_KEY, UNSUPPORTED_PLATFORM, CONTAINER_MISCONFIGURED } = ErrorCode
 
-    expect(path).toBe('/tmp/restored.png')
-  })
+  // The records of the encrypted provider are not for this one, on any platform.
+  expect(await refused(...secrets)).toEqual([INVALID_KEY, INVALID_KEY, INVALID_KEY])
+  expect(await refused(
+    () => assets.save({ ...SAVED, zoneName }),
+    () => assets.fetch({ ...FETCHED, zoneName }),
+    () => assets.remove({ recordName: 'avatar', zoneName }),
+    // Nor is there a temporary directory to put it in.
+    () => assets.fetch(AVATAR)
+  )).toEqual([1, 2, 3, 4].map(() => UNSUPPORTED_PLATFORM))
+  // Nor anything to stop a transfer with.
+  expect(await assets.cancel(AVATAR)).toBe(false)
 
-  it('fetch resolves null when the record does not exist', async () => {
-    setUp(
-      [{ json: { records: [{ recordName: 'avatar', serverErrorCode: 'NOT_FOUND' }] } }],
-      {}
-    )
+  __resetConfig()
+  const calls = [() => assets.save(SAVED), () => assets.fetch(FETCHED), () => assets.remove(AVATAR)]
+  expect(await refused(...calls)).toEqual(calls.map(() => CONTAINER_MISCONFIGURED))
+  for (const call of calls) await expect(call()).rejects.toThrow('configureCloudKit')
+  configureCloudKit(config)
+  expect(await refused(calls[0])).toEqual([CONTAINER_MISCONFIGURED])
+  await expect(calls[0]()).rejects.toThrow('configureGoogleDriveFiles')
+  expect(requests).toEqual([])
 
-    await expect(
-      assets.fetch({ recordName: 'avatar', fieldName: 'image', destinationUri: '/tmp/x.png' })
-    ).resolves.toBeNull()
-  })
-
-  it('save rejects a file over the 15 MB CloudKit Web Services asset limit', async () => {
-    const { adapter } = setUp([{ json: {} }], {})
-    // Big enough to trip the guard without actually allocating 15 MB in the test.
-    const original = adapter.statSize
-    adapter.statSize = () => Promise.resolve(15 * 1024 * 1024 + 1)
-    void original
-
-    await expect(
-      assets.save({ recordName: 'avatar', fieldName: 'image', fileUri: '/tmp/huge.bin' })
-    ).rejects.toMatchObject({ code: ErrorCode.PAYLOAD_TOO_LARGE })
-  })
+  native.setPlatform('ios')
+  expect(await refused(...secrets)).toEqual([INVALID_KEY, INVALID_KEY, INVALID_KEY])
+  for (const call of ['ckSaveAsset', 'ckFetchAsset', 'ckDeleteRecord'])
+    expect(native.module[call]).not.toHaveBeenCalled()
 })

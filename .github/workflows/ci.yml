@@ -60,9 +60,9 @@ jobs:
 
   ios:
     name: iOS build (New Architecture)
-    # macos-26 for Xcode 26: Expo SDK 57 pulls Swift Package Manager
-    # dependencies declared with Swift tools 6.2, which the macos-15 image's
-    # Swift 6.1 refuses to resolve.
+    # macos-26 for Xcode 26: Expo pulls Swift Package Manager dependencies
+    # declared with Swift tools 6.2, which the macos-15 image's Swift 6.1
+    # refuses to resolve.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -90,6 +90,9 @@ jobs:
       # minutes on pod install and a full build.
       - name: Check the Objective-C surface
         run: yarn check:objc
+      # Runs the listing of the CloudKit keys against a CloudKit made for it.
+      - name: Test the listing of CloudKit keys
+        run: yarn check:feeds
       - name: Build the config plugin
         run: yarn build-plugin
       - name: Prebuild the example
@@ -220,10 +223,10 @@ jobs:
 
       - run: yarn build && yarn build-plugin
 
-      # The example app cannot cover this. It is Expo SDK 57, which pins React
-      # Native 0.86, and 0.82 removed the Legacy Architecture outright - so no
-      # Expo 57 app can exercise the #ifndef RCT_NEW_ARCH_ENABLED half of the
-      # bridge. A bare fixture on 0.76 is the only way to compile it.
+      # The example app cannot cover this: it is on a current React Native, and
+      # 0.82 removed the Legacy Architecture outright. A bare fixture on the
+      # last version that has it is the only way to compile the
+      # #ifndef RCT_NEW_ARCH_ENABLED half of the bridge.
       - name: Create a bare React Native 0.81 fixture
         run: |
           set -euo pipefail

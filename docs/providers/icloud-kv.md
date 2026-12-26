@@ -78,6 +78,18 @@ icloudKV.onAccountChange(({ status, identityChanged }) => {
 
 Without this, a device that switches Apple ID keeps serving the previous user's data.
 
+`identityChanged` is true when another account signed in, and when one signs in on a device where the app has not seen any before. A sign-out and the same account coming back report `false`.
+
+The event reaches a running app only. To notice a switch made while the app was closed, compare the account at launch with the one you saved:
+
+```ts
+const account = await icloudKV.getAccountId?.()
+if (account != null && account !== savedAccount)
+  clearUserScopedCaches()
+```
+
+The id is opaque, stays the same for one account on this device and is `null` when nobody is signed in. Another device may report a different id for the same account, so don't use it to match users across devices. `cloudKit` and `cloudKitEncrypted` report the same id natively: it is the same iCloud account.
+
 ## `sync()` does not mean "stored"
 
 ```ts

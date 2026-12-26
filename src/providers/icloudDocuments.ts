@@ -1,6 +1,9 @@
 import { Platform } from 'react-native'
 
-import { getNativeModule, requireNativeModule } from '../internal/nativeModule'
+import {
+  assertStillSignedIn, getICloudIdentity, getNativeModule, noteAccount, orNull, readForAccount, requireNativeModule,
+} from '../internal/nativeModule'
+import { createWriteOrder } from '../internal/writeOrder'
 import { CloudSyncError, ErrorCode, normalizeError, unsupportedPlatform } from '../errors'
 
 const NAME = 'icloudDocuments' as const
@@ -9,6 +12,18 @@ const APPLE_PLATFORMS = ['ios', 'macos'] as const
 
 /** Default wait for a file to come down from iCloud before reporting a timeout. */
 const DEFAULT_FETCH_TIMEOUT_MS = 60_000
+
+/** The device works on several documents at once, so writes to the same one have to be kept in order here. */
+const writes = createWriteOrder<string>((a, b) => a === b)
+
+/** Who is signed in to iCloud Drive: an app with documents need not have CloudKit. */
+const noteOwner = (): ReturnType<typeof noteAccount> => noteAccount(getICloudIdentity)
+
+/** A document that has to wait must not go to whoever has signed in since. */
+function holdForAccount(): () => Promise<void> {
+  const noted = noteOwner()
+  return () => assertStillSignedIn(noted, NAME)
+}
 
 function isApplePlatform(): boolean {
   const os: string | undefined = Platform?.OS
@@ -71,6 +86,14 @@ export interface DocumentEntry {
    */
   isDownloaded: boolean
   isDownloading: boolean
+  /**
+   * True for a folder, which the user can make here in Files.app. `save` does
+   * not put a file in its place and `remove` does not delete it: the documents
+   * in it would go with it. A document package counts as a document.
+   *
+   * Absent on a native build older than this JS.
+   */
+  isDirectory?: boolean
 }
 
 export interface DocumentFetchOptions {
@@ -133,8 +156,9 @@ export const icloudDocuments = {
   },
 
   /**
-   * Copies a local file into iCloud Drive under `name`, replacing whatever was
-   * there. Resolves the resulting iCloud path.
+   * Copies a local file into iCloud Drive under `name`, replacing the document
+   * that was there. Resolves the resulting iCloud path. Rejects with
+   * `ERR_INVALID_KEY` when `name` is a folder there and `fileUri` is not one.
    *
    * Resolving means "handed to iCloud", not "in the cloud" - the system uploads
    * in the background whether or not the app is running. Same distinction as
@@ -145,7 +169,9 @@ export const icloudDocuments = {
     assertSupported()
     assertValidName(options.name)
     try {
-      return await requireNativeModule().docSave(options.fileUri, options.name)
+      return await writes.run(
+        options.name, () => requireNativeModule().docSave(options.fileUri, options.name), holdForAccount
+      )
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -171,11 +197,11 @@ export const icloudDocuments = {
     assertValidName(options.name)
     assertValidTimeout(options.timeoutMs)
     try {
-      return await requireNativeModule().docFetch(
+      return await readForAccount(() => orNull(requireNativeModule().docFetch(
         options.name,
         options.destinationUri ?? null,
         options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
-      )
+      )), NAME, noteOwner())
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -198,13 +224,14 @@ export const icloudDocuments = {
 
   /**
    * Deletes a file from iCloud Drive - on every device, and from the user's
-   * Files.app. Resolves false when it was already gone.
+   * Files.app. Resolves false when it was already gone. Rejects with
+   * `ERR_INVALID_KEY` when `name` is a folder.
    */
   remove: async (name: string): Promise<boolean> => {
     assertSupported()
     assertValidName(name)
     try {
-      return await requireNativeModule().docRemove(name)
+      return await writes.run(name, () => requireNativeModule().docRemove(name), holdForAccount)
     }
     catch (e) {
       throw normalizeError(e, NAME)

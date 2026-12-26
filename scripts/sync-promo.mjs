@@ -49,6 +49,14 @@ block = block
 
 if (block.includes('{{')) throw new Error('canonical block still has an unfilled placeholder')
 
+// What is fetched is pushed to the default branch with nobody reading it, and
+// the docs site compiles the README as MDX, where braces and import lines are
+// code. A code fence left open would also hide the headings below the block
+// from the script that splits the README into pages.
+const fences = block.match(/^\s*(```|~~~)/gm) ?? []
+if (/[{}]|<script\b|^\s*(import|export)\s/im.test(block) || fences.length % 2 !== 0)
+  throw new Error('the canonical block has braces, a script, an import or an open code fence in it, nothing changed')
+
 const readme = readFileSync(README, 'utf8')
 const from = readme.indexOf(START)
 const to = readme.indexOf(END)

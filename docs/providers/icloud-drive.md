@@ -80,7 +80,7 @@ if (!(await icloudDocuments.isAvailable()))
 await icloudDocuments.save({ fileUri: localPath, name: 'Export 2024.csv' })
 
 const files = await icloudDocuments.list()
-// [{ name: 'Export 2024.csv', sizeBytes: 8241, isDownloaded: true, isDownloading: false }]
+// [{ name: 'Export 2024.csv', sizeBytes: 8241, isDownloaded: true, isDownloading: false, isDirectory: false }]
 
 const path = await icloudDocuments.fetch({ name: 'Export 2024.csv' })
 await icloudDocuments.remove('Export 2024.csv')
@@ -99,6 +99,8 @@ A name is a single file name inside the app's `Documents` folder. These reject w
 As with [`icloudKVSync()`](icloud-kv.md#sync-does-not-mean-stored), a resolved promise means the system has the file, not the cloud. iOS uploads it in the background, even if your app is not running. No API waits for the upload.
 
 Saving a document onto itself (`save` with the path `fetch` returned and the same `name`) is a no-op, so fetch, edit in place, save is safe.
+
+What you ask for last stays, whether you await the calls or not: a `save` or `remove` waits for the earlier ones of the same name. One that had to wait rejects with `ERR_CANCELLED` when another account has signed in meanwhile, and so does a `fetch` when that has happened by the time the document is here.
 
 ## `fetch` before you read
 
@@ -126,6 +128,7 @@ const path = await icloudDocuments.fetch({
 
 `destinationUri` rules:
 
+- it must be an absolute path or a `file://` URL, like `fileUri` in `save`; anything else rejects with `ERR_INVALID_KEY`
 - it must name a file; an existing file is replaced, a directory is never deleted (the call rejects)
 - a symlink is replaced as a link; its target is left alone
 - naming the document's own path is a no-op
@@ -151,6 +154,8 @@ const tick = setInterval(async () => {
 ## Deleting
 
 `remove` deletes from iCloud (every device and Files.app). It resolves `false` when the file was already gone. A file not yet downloaded to this device is removed through its placeholder.
+
+Folders are left alone. The user can make one in Files.app, and `list()` reports it with `isDirectory: true`. `remove` rejects it with `ERR_INVALID_KEY`, and so does a `save` that would put a file in its place. A document package counts as a document.
 
 Users can delete these files from Files.app at any time. Treat a missing file as normal, not corruption.
 

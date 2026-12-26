@@ -10637,8 +10637,12 @@ __metadata:
     typescript: "npm:@typescript/typescript6@^6.0.2"
     typescript-eslint: "npm:^8.72.1"
   peerDependencies:
+    expo: "*"
     react: "*"
     react-native: ">=0.71"
+  peerDependenciesMeta:
+    expo:
+      optional: true
   languageName: unknown
   linkType: soft
 

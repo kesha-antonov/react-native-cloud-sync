@@ -90,6 +90,9 @@ export const resolveByPreferenceOrder: ResolveFn = declare(false, candidates =>
  * candidate loses to any dated one, and preference order breaks a tie among
  * undated ones.
  *
+ * Read repair is more careful with it: the server dates a copy anew, so one is
+ * written only when every provider with timestamps has answered.
+ *
  * ```ts
  * createCloudStore({
  *   providers: ['cloudKit', 'googleDrive'],   // both report server time
@@ -150,7 +153,9 @@ export function resolveByModifiedAt(
  * every resolve. When two candidates hold the "same" element with different
  * fields (an object whose non-key fields differ), the first-seen copy wins -
  * this merges *membership*, not per-element conflicts. Primitives are
- * deduplicated by value; supply `key` for arrays of objects.
+ * deduplicated by value; supply `key` for arrays of objects. An element for
+ * which `key` gives no string or number, or throws, is compared as a whole, so
+ * elements without an id are not taken for one another.
  *
  * ```ts
  * createCloudStore({
@@ -163,12 +168,15 @@ export function resolveByModifiedAt(
 export function resolveByUnion<T = unknown>(
   options: { key?: (item: T) => string | number } = {}
 ): ResolveFn {
-  const keyOf = options.key ?? ((item: T) => JSON.stringify(item))
+  const identify = (item: T): string => {
+    const id = idOf(item, options.key)
+    return id == null ? `json:${JSON.stringify(item)}` : `${typeof id}:${id}`
+  }
 
   return declare(false, (candidates: ResolveCandidate[]): string | null => {
     if (candidates.length === 0) return null
 
-    const merged = new Map<string | number, T>()
+    const merged = new Map<string, T>()
     let sawArray = false
 
     for (const candidate of candidates) {
@@ -176,8 +184,8 @@ export function resolveByUnion<T = unknown>(
       if (items == null) continue
       sawArray = true
       for (const item of items) {
-        const key = keyOf(item)
-        if (!merged.has(key)) merged.set(key, item)
+        const id = identify(item)
+        if (!merged.has(id)) merged.set(id, item)
       }
     }
 
@@ -187,6 +195,19 @@ export function resolveByUnion<T = unknown>(
 
     return JSON.stringify([...merged.values()])
   })
+}
+
+/** What the app's `key` calls the element, or null when it has no name for it. */
+function idOf<T>(item: T, key: ((item: T) => string | number) | undefined): string | number | null {
+  if (key == null) return null
+  try {
+    const id: unknown = key(item)
+    return typeof id === 'string' || (typeof id === 'number' && !Number.isNaN(id)) ? id : null
+  }
+  catch {
+    // Written for other elements than this one, which may come from an old version of the app.
+    return null
+  }
 }
 
 function arrayOf<T>(value: string): T[] | null {

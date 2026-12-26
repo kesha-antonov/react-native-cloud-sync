@@ -33,12 +33,16 @@ jobs:
       - name: Enable Corepack
         run: corepack enable
 
-      # No `cache: yarn`. The Actions cache is shared with every other workflow
-      # run on the default branch, so a poisoned entry would be restored
-      # straight into the job that produces the published tarball.
+      # No cache. The Actions cache is shared with every other workflow run on
+      # the default branch, so a poisoned entry would be restored straight into
+      # the job that produces the published tarball. Leaving `cache` out is not
+      # enough: setup-node turns caching on by itself when package.json names a
+      # package manager, and Yarn does not verify the platform binaries it
+      # restores.
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - name: Check the tag matches package.json
         if: github.event_name == 'release'
@@ -94,6 +98,7 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
 
       # npm trusted publishing (OIDC) needs npm >= 11.5.1. The runner's bundled
       # npm is new enough today, but node-version: 24 floats, so this pins the

@@ -1,251 +1,116 @@
-import { CloudKitRestClient } from '../internal/cloudKitRest'
-import {
-  GoogleDriveClient, type GoogleDriveSessionStore, type GoogleDriveUploadSession,
-} from '../internal/googleDriveRest'
+import { type CloudSyncError, ErrorCode } from '../errors'
+import type { CloudKitRestClient } from '../internal/cloudKitRest'
+import { GoogleDriveClient } from '../internal/googleDriveRest'
+import { checkKey } from '../internal/keys'
 import { MAX_RETRY_AFTER_MS } from '../internal/records'
-import { base64ToBytes, bytesToBase64 } from '../internal/base64'
-import { CloudSyncError, ErrorCode } from '../errors'
+import { bytesOf, type CloudKitReply, each, failureOf, fakeDrives, onOwnClock, serveCloudKit } from './fakes'
 
-interface Reply {
-  status?: number
-  json?: unknown
-  text?: string
-  headers?: Record<string, string>
-}
+/** What the clients of Google Drive and of CloudKit over REST tell whom, and what they believe of an answer. */
 
-interface Call { url: string; method: string; headers: Headers; body?: unknown }
+onOwnClock()
 
-function makeFetch(replies: Reply[]) {
-  const calls: Call[] = []
-  let i = 0
-  const fetchImpl = ((url: string, init: RequestInit) => {
-    calls.push({ url, method: init.method ?? 'GET', headers: new Headers(init.headers), body: init.body })
-    const reply = replies[Math.min(i, replies.length - 1)]
-    i += 1
-    const status = reply.status ?? 200
-    return Promise.resolve({
-      ok: status >= 200 && status < 300,
-      status,
-      json: () => Promise.resolve(reply.json ?? {}),
-      text: () => Promise.resolve(reply.text ?? JSON.stringify(reply.json ?? {})),
-      arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-      headers: new Headers(reply.headers ?? {}),
-    } as unknown as Response)
+const source = { size: 1, read: () => Promise.resolve(bytesOf('v')) }
+const sink = { write: () => Promise.resolve() }
+
+afterEach(() => jest.restoreAllMocks())
+
+it('no token ends up in the error about a request that did not get through', async () => {
+  /** What some implementations of `fetch` reject with: the whole request. */
+  const fetchImpl = ((url: string, { headers }: RequestInit) => {
+    const tokens = `${decodeURIComponent(url)} ${new Headers(headers).get('Authorization')}`
+    const e = new Error(`connect failed: ${url} ${tokens}`)
+    return Promise.reject(Object.assign(e, { name: 'FetchError', config: { url, headers } }))
   }) as unknown as typeof fetch
-  return { fetchImpl, calls }
-}
-
-const SOURCE = { size: 3, read: () => Promise.resolve(new Uint8Array([1, 2, 3])) }
-
-describe('Drive: bearer token never leaves googleapis.com', () => {
-  it('ignores a persisted session URL on another host and never sends it the token', async () => {
-    // A tampered (or corrupted) sessionStore entry used to receive
-    // `Authorization: Bearer <token>` on the offset query.
-    const persisted = new Map<string, GoogleDriveUploadSession>([
-      ['f.db', {
-        sessionUrl: 'https://attacker.example/steal', size: 3, hashedBytes: 0, hash: 0x811c9dc5, accountId: 'acc',
-      }],
-    ])
-    const sessionStore: GoogleDriveSessionStore = {
-      get: n => Promise.resolve(persisted.get(n) ?? null),
-      set: (n, s) => {
-        persisted.set(n, s)
-        return Promise.resolve()
-      },
-      remove: (n) => {
-        persisted.delete(n)
-        return Promise.resolve()
-      },
-    }
-    const { fetchImpl, calls } = makeFetch([
-      { json: { user: { permissionId: 'acc' } } },
-      { json: { files: [] } },
-      { headers: { Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=ok' } },
-      { status: 200, json: { id: 'new' } },
-    ])
-    const client = new GoogleDriveClient({ getAccessToken: () => 'secret-token', fetchImpl, sessionStore })
-
-    await client.uploadFile('f.db', SOURCE)
-
-    expect(calls.some(c => c.url.includes('attacker.example'))).toBe(false)
-    for (const c of calls) expect(c.url.startsWith('https://www.googleapis.com/')).toBe(true)
-  })
-
-  it('rejects a Location header outside googleapis.com', async () => {
-    const { fetchImpl, calls } = makeFetch([
-      { json: { files: [] } },
-      { headers: { Location: 'https://www.googleapis.com.evil.example/upload/x' } },
-    ])
-    const client = new GoogleDriveClient({ getAccessToken: () => 'secret-token', fetchImpl })
-
-    await expect(client.uploadFile('f.db', SOURCE)).rejects.toMatchObject({ serverErrorCode: 'UNTRUSTED_URL' })
-    expect(calls).toHaveLength(2)
-  })
-
-  it('accepts upload sessions on a googleapis.com subdomain under /upload/', async () => {
-    const { fetchImpl, calls } = makeFetch([
-      { json: { files: [] } },
-      { headers: { Location: 'https://content.googleapis.com/upload/drive/v3/files?upload_id=1' } },
-      { status: 200, json: { id: 'new' } },
-    ])
-    const client = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl })
-    await client.uploadFile('f.db', SOURCE)
-    expect(calls[2].url).toBe('https://content.googleapis.com/upload/drive/v3/files?upload_id=1')
+  const kit = { apiToken: 'api/secret+1', getAuthToken: () => 'web/secret+2', fetchImpl }
+  await each({
+    Drive: () => new GoogleDriveClient({ getAccessToken: () => 'ya29.secret/token+1', fetchImpl }).getAllKeys(),
+    CloudKit: () => serveCloudKit(undefined, kit).client.getRecord('k'),
+  }, async (call: () => Promise<unknown>) => {
+    const { code, cause } = await failureOf(call())
+    expect(code).toBe(ErrorCode.NETWORK_UNAVAILABLE)
+    expect(cause).toMatchObject({ name: 'FetchError', message: expect.stringContaining('connect failed') as string })
+    expect((cause as Error).message).not.toContain('secret')
+    expect(cause).not.toHaveProperty('config')
   })
 })
 
-describe('Drive: server-controlled values', () => {
-  it('clamps an absurd Retry-After and ignores a negative one', async () => {
-    const huge = makeFetch([{ status: 429, headers: { 'Retry-After': '999999999' } }])
-    const c1 = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl: huge.fetchImpl })
-    const e1 = await c1.getQuota().catch((e: unknown) => e) as CloudSyncError
-    expect(e1.code).toBe(ErrorCode.RATE_LIMITED)
-    expect(e1.retryAfterMs).toBe(MAX_RETRY_AFTER_MS)
-
-    const neg = makeFetch([{ status: 503, headers: { 'Retry-After': '-30' } }])
-    const c2 = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl: neg.fetchImpl })
-    const e2 = await c2.getQuota().catch((e: unknown) => e) as CloudSyncError
-    expect(e2.retryAfterMs).toBe(0)
-  })
-
-  it('path-encodes server-issued file ids', async () => {
-    const { fetchImpl, calls } = makeFetch([
-      { json: { files: [{ id: '../about?x=', name: 'k' }] } },
-      { text: 'v' },
-    ])
-    const client = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl })
-    await client.getItem('k')
-    expect(calls[1].url).toBe('https://www.googleapis.com/drive/v3/files/..%2Fabout%3Fx%3D?alt=media')
-  })
-
-  it('rejects a non-numeric file size instead of reporting an empty download as done', async () => {
-    const { fetchImpl } = makeFetch([
-      { json: { files: [{ id: 'id1', name: 'f' }] } },
-      { json: { size: 'lots' } },
-    ])
-    const client = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl })
-    const writes: Uint8Array[] = []
-    await expect(client.downloadFile('f', { write: (b) => {
-      writes.push(b)
-      return Promise.resolve()
-    } })).rejects.toBeInstanceOf(CloudSyncError)
-    expect(writes).toHaveLength(0)
+it('the global fetch is not called as a method of a client, which browsers refuse', async () => {
+  const drives = fakeDrives({ t: 'alice' })
+  drives.seed('alice', 'k', 'v')
+  // It says nothing of times, which is no reason to fail.
+  const record = { recordName: 'k', fields: { value: { value: 'v' } } }
+  await each({
+    Drive: [drives.fetchImpl, () => new GoogleDriveClient({ getAccessToken: () => 't' }).getItem('k')],
+    CloudKit: [
+      serveCloudKit(() => ({ json: { records: [record] } })).config.fetchImpl!,
+      () => serveCloudKit(undefined, { fetchImpl: undefined }).client.getRecord('k'),
+    ],
+  }, async ([answer, read]: [typeof fetch, () => Promise<unknown>]) => {
+    jest.spyOn(globalThis, 'fetch').mockImplementation(function (this: unknown, ...request) {
+      if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation')
+      return answer(...request)
+    })
+    expect(await read()).toBe('v')
   })
 })
 
-describe('Drive: multipart boundary', () => {
-  it('never uses a boundary that appears in the value', async () => {
-    // A value carrying the boundary line ends the content part early and
-    // injects whatever follows as another part.
-    const realRandom = Math.random
-    const realCrypto = (globalThis as { crypto?: unknown }).crypto
-    Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true, writable: true })
-    let n = 0
-    Math.random = () => (n++ < 4 ? 0.5 : 0.25)
-    try {
-      const predictable = `rncs-${(0.5).toString(36).slice(2).repeat(4)}`
-      const value = `x\r\n--${predictable}\r\nContent-Type: text/plain\r\n\r\ninjected\r\n--${predictable}--`
-      const { fetchImpl, calls } = makeFetch([{ json: { files: [] } }, { json: { id: 'n' } }])
-      const client = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl })
-      await client.setItem('k', value)
+it('an id that Drive gives out stays in its place in the address', async () => {
+  const drives = fakeDrives({ t: 'alice' })
+  const { id } = drives.put('alice', '../about?x=', 'k', 'v')
+  const client = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl: drives.fetchImpl })
+  expect(await client.getItem('k')).toBe('v')
+  await client.setItem('k', 'w')
+  await client.downloadFile('k', sink)
+  await client.uploadFile('k', source)
+  await client.removeItem('k')
+  const named = drives.calls.filter(call => call.id === id)
+  expect(named.map(({ call }) => call.split(' ')[0])).toEqual(['GET', 'PATCH', 'GET', 'GET', 'PATCH', 'DELETE'])
+})
 
-      const contentType = calls[1].headers.get('Content-Type') ?? ''
-      const boundary = /boundary=(.+)$/.exec(contentType)?.[1] ?? ''
-      expect(boundary).not.toBe(predictable)
-      expect(value.includes(boundary)).toBe(false)
-      // Exactly the two parts this client wrote.
-      expect(String(calls[1].body).split(`--${boundary}`)).toHaveLength(4)
-    }
-    finally {
-      Math.random = realRandom
-      Object.defineProperty(globalThis, 'crypto', { value: realCrypto, configurable: true, writable: true })
-    }
+it('CloudKit is believed no address without TLS, no value of another record and no wait of years', async () => {
+  const open = jest.fn()
+  await each<[CloudKitReply['json'], (client: CloudKitRestClient) => Promise<unknown>, Partial<CloudSyncError>]>({
+    'an address to download from': [
+      { records: [{ recordName: 'r', fields: { f: { value: { downloadURL: 'http://cvws.example/${f}' } } } }] },
+      c => c.fetchAsset('r', 'f'), { serverErrorCode: 'UNTRUSTED_URL' },
+    ],
+    'an address to upload to': [
+      { tokens: [{ url: 'http://upload.example/a' }] },
+      c => c.uploadAsset('r', 'f', bytesOf('v')), { serverErrorCode: 'UNTRUSTED_URL' },
+    ],
+    'another record': [
+      { records: [{ recordName: 'other', fields: { value: { value: 'not mine' } } }] },
+      c => c.getRecord('k'), { code: ErrorCode.UNKNOWN },
+    ],
+    'a wait': [
+      { serverErrorCode: 'THROTTLED', retryAfter: 1e9 }, c => c.getRecord('k'), { retryAfterMs: MAX_RETRY_AFTER_MS },
+    ],
+  }, async ([json, ask, e]) => {
+    const xhrImpl = () => ({ open, send: () => undefined, upload: {} }) as unknown as XMLHttpRequest
+    expect(await failureOf(ask(serveCloudKit(() => ({ json }), { xhrImpl }).client))).toMatchObject(e)
+    expect(open).not.toHaveBeenCalled()
   })
 })
 
-describe('CloudKit REST', () => {
-  function makeCk(replies: Reply[]) {
-    const { fetchImpl, calls } = makeFetch(replies)
-    const opened: string[] = []
-    const xhrImpl = (): XMLHttpRequest => ({
-      open: (_m: string, url: string) => opened.push(url),
-      send: () => undefined,
-      upload: {},
-    }) as unknown as XMLHttpRequest
-    const client = new CloudKitRestClient({
-      containerIdentifier: 'iCloud.test',
-      apiToken: 'api',
-      environment: 'development',
-      getAuthToken: () => 'web',
-      fetchImpl,
-      xhrImpl,
-      timeoutMs: 0,
-    })
-    return { client, calls, opened }
-  }
-
-  it('does not serve another record\'s value for the requested key', async () => {
-    const { client } = makeCk([
-      { json: { records: [{ recordName: 'other', fields: { value: { value: 'not-mine' } } }] } },
+it('a key with half of a surrogate pair is refused before anything is sent', async () => {
+  // It stands in no URL. In a body it turns into another character, so the file
+  // is not found again and every save makes a new one.
+  const HALF = 'a\uD83D'
+  const drives = fakeDrives({ t: 'alice' })
+  const client = new GoogleDriveClient({ getAccessToken: () => 't', fetchImpl: drives.fetchImpl })
+  for (const name of [HALF, '', undefined as unknown as string])
+    for (const call of [
+      () => client.getItem(name), () => client.getItems(['ok', name]),
+      () => client.getItemWithMeta(name), () => client.getItemsWithMeta(['ok', name]),
+      () => client.setItem(name, 'v'), () => client.setItems([['ok', 'v'], [name, 'v']]),
+      () => client.removeItem(name), () => client.removeItems(['ok', name]),
+      () => client.uploadFile(name, source), () => client.downloadFile(name, sink),
     ])
-    await expect(client.getRecord('mine')).rejects.toMatchObject({ code: ErrorCode.UNKNOWN })
-  })
+      expect((await failureOf(call())).code).toBe(ErrorCode.INVALID_KEY)
+  expect(drives.calls).toEqual([])
 
-  it('refuses a record of another type under the requested name', async () => {
-    const foreign = { records: [{ recordName: 'k', recordType: 'Other', fields: { value: { value: 'x' } } }] }
-    await expect(makeCk([{ json: foreign }]).client.getRecord('k')).rejects.toMatchObject({
-      code: ErrorCode.INVALID_KEY,
-    })
-    await expect(makeCk([{ json: foreign }]).client.getRecords(['k'])).rejects.toMatchObject({
-      code: ErrorCode.INVALID_KEY,
-    })
-    await expect(makeCk([{ json: foreign }]).client.fetchAsset('k', 'value')).rejects.toMatchObject({
-      code: ErrorCode.INVALID_KEY,
-    })
-  })
-
-  it('reads a record whose type matches', async () => {
-    const own = { records: [{ recordName: 'k', recordType: 'KVBlob', fields: { value: { value: 'mine' } } }] }
-    expect(await makeCk([{ json: own }]).client.getRecord('k')).toBe('mine')
-  })
-
-  it('refuses a plain-HTTP asset download URL', async () => {
-    const { client, opened } = makeCk([
-      {
-        json: {
-          records: [{ recordName: 'r', fields: { f: { value: { downloadURL: 'http://cvws.example/${f}' } } } }],
-        },
-      },
-    ])
-    await expect(client.fetchAsset('r', 'f')).rejects.toMatchObject({ serverErrorCode: 'UNTRUSTED_URL' })
-    expect(opened).toHaveLength(0)
-  })
-
-  it('refuses a plain-HTTP asset upload URL', async () => {
-    const { client, opened } = makeCk([{ json: { tokens: [{ url: 'http://upload.example/a' }] } }])
-    await expect(client.uploadAsset('r', 'f', new Uint8Array([1]))).rejects.toMatchObject({
-      serverErrorCode: 'UNTRUSTED_URL',
-    })
-    expect(opened).toHaveLength(0)
-  })
-
-  it('clamps CloudKit retryAfter', async () => {
-    const { client } = makeCk([{ json: { serverErrorCode: 'THROTTLED', retryAfter: 1e9 } }])
-    const e = await client.getRecord('k').catch((x: unknown) => x) as CloudSyncError
-    expect(e.retryAfterMs).toBe(MAX_RETRY_AFTER_MS)
-  })
-})
-
-describe('base64ToBytes strictness', () => {
-  it('rejects characters outside the alphabet instead of decoding garbage', () => {
-    expect(() => base64ToBytes('AA*A')).toThrow(TypeError)
-    expect(() => base64ToBytes('AAAAÿAAA')).toThrow(TypeError)
-    expect(() => base64ToBytes('AAAAA')).toThrow(TypeError)
-  })
-
-  it('still round-trips and tolerates whitespace and padding', () => {
-    const bytes = new Uint8Array([0, 255, 128, 7, 9])
-    const b64 = bytesToBase64(bytes)
-    expect(base64ToBytes(`${b64.slice(0, 4)}\n${b64.slice(4)}`)).toEqual(bytes)
-  })
+  for (const provider of ['icloudKV', 'googleDrive', 'cloudKit'] as const)
+    for (const key of [HALF, '\uDE00a', '\uDE00\uD83D', `${HALF}b`])
+      expect(checkKey(key, [provider])?.reason).toBe('a key must not contain half of a surrogate pair')
+  expect(checkKey('a\uD83D\uDE00\uD83D\uDE00', ['icloudKV', 'googleDrive'])).toBeNull()
 })

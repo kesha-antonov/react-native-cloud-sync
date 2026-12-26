@@ -25,6 +25,11 @@ export type AccountChangeNativeEvent = {
   status: string
   identityChanged: boolean
   provider: string
+  /**
+   * The key-value store's status, sent along when CloudKit reports another
+   * user: that event reaches the key-value store's listeners as well.
+   */
+  kvStatus?: string
 }
 
 export type DocumentEntryNativeEvent = {
@@ -33,6 +38,8 @@ export type DocumentEntryNativeEvent = {
   /** False when the file exists in the account but has no local copy yet. */
   isDownloaded: boolean
   isDownloading: boolean
+  /** True for a folder. Absent on a native build older than this JS. */
+  isDirectory?: boolean
 }
 
 /** One key of a batch write or delete that did not go through. */
@@ -90,6 +97,12 @@ export interface Spec extends TurboModule {
    * `available` or `noAccount`.
    */
   kvGetAccountStatus: () => Promise<string>
+
+  /**
+   * An opaque id of the iCloud account the key-value store belongs to, the same
+   * from launch to launch on this device. Null when nobody is signed in.
+   */
+  kvGetAccountId: () => Promise<string | null>
 
   kvGetItem: (key: string) => Promise<string | null>
   kvSetItem: (key: string, value: string) => Promise<void>
@@ -181,7 +194,7 @@ export interface Spec extends TurboModule {
     encrypted: boolean
   ) => Promise<BatchFailureNative[]>
   ckDeleteRecords: (recordNames: string[], zoneName: string | null) => Promise<BatchFailureNative[]>
-  ckQueryRecordNames: (recordType: string, zoneName: string | null) => Promise<string[]>
+  ckListRecordNames: (recordType: string, zoneName: string) => Promise<string[]>
 
   ckCreateZone: (zoneName: string) => Promise<void>
   ckDeleteZone: (zoneName: string) => Promise<void>
@@ -241,6 +254,15 @@ export interface Spec extends TurboModule {
   readonly onRemoteChange: EventEmitter<RemoteChangeNativeEvent>
   readonly onAccountChange: EventEmitter<AccountChangeNativeEvent>
   readonly onAssetProgress: EventEmitter<AssetProgressNativeEvent>
+
+  /**
+   * Tells the native side that JS now listens for an event, by its bare name
+   * (`remoteChange`). Call it right after attaching a listener.
+   *
+   * What fired before then was kept back, because an event sent while nobody
+   * listens is lost. This has it delivered, and later ones sent as they come.
+   */
+  eventsReady: (eventName: string) => void
 
   // -------------------------------------------------------------- tooling
 

@@ -49,7 +49,7 @@ The best option when it fits: iCloud Keychain already solves the hard part, gett
 createCloudStore({ providers: ['cloudKitEncrypted', 'googleDrive'], writeMode: 'mirror' })
 ```
 
-**Values are not queryable.** CloudKit cannot index an encrypted field, so there is no server-side filtering or sorting. `getAllKeys()` still works, since it queries record names.
+**Values are not queryable.** CloudKit cannot index an encrypted field, so there is no server-side filtering or sorting. `getAllKeys()` still works, since it lists record names.
 
 **Keys are not encrypted.** Record names are visible to Apple: `settings.theme` is a fine key, `patient.7f3a-diagnosis-hiv` is not. The codec has the same rule, since `getAllKeys()`, tiering and read repair need cleartext keys.
 

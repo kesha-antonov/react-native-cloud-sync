@@ -188,6 +188,16 @@ export const PAGES = [
     file: 'docs/encryption.md',
   },
   {
+    id: 'security',
+    category: 'Core',
+    title: 'Security',
+    sidebarLabel: 'Security',
+    description:
+      'Which hosts the library contacts, what it leaves on the device, how it keeps several users '
+      + 'apart, and what your app has to look after.',
+    file: 'docs/security.md',
+  },
+  {
     id: 'hooks',
     category: 'Core',
     title: 'React hooks',

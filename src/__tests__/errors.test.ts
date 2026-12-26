@@ -1,117 +1,76 @@
 import {
-  CloudSyncError,
-  ErrorCode,
-  isCloudSyncError,
-  isRetryable,
-  normalizeError,
-  requiresUserAction,
+  batchError, CloudSyncError, ErrorCode, isCancelled, isCloudSyncError, isRetryable, normalizeError, requiresUserAction,
 } from '../errors'
 
+const INFO = {
+  retryAfterMs: 2500, limitBytes: 10, actualBytes: 20, serverValue: 'theirs', provider: 'cloudKit',
+  serverErrorCode: 'EXISTS',
+}
+
+/** What React Native makes of a native rejection. */
+const bridged = (fields: object): Error => Object.assign(new Error('said so'), { code: 'ERR_CONFLICT', ...fields })
+
 describe('CloudSyncError', () => {
-  it('keeps instanceof working after the ES5 Error downlevel', () => {
-    const e = new CloudSyncError(ErrorCode.NOT_SIGNED_IN, 'nope')
+  it('is known by its class, and by its shape where the bridge lost the class', () => {
+    const e = new CloudSyncError(ErrorCode.TIMEOUT, 'late')
     expect(e).toBeInstanceOf(CloudSyncError)
     expect(e).toBeInstanceOf(Error)
+    expect(e.name).toBe('CloudSyncError')
+    expect(isCloudSyncError(e)).toBe(true)
+    expect(isCloudSyncError({ code: 'ERR_TIMEOUT' })).toBe(true)
   })
 
-  it('recognises a plain bridged object, not just a real instance', () => {
-    // The bridge does not preserve the prototype on every path, so the guard
-    // has to test shape rather than identity.
-    const bridged = { code: 'ERR_QUOTA_EXCEEDED', message: 'full' }
-    expect(isCloudSyncError(bridged)).toBe(true)
-    expect(isCloudSyncError({ code: 'SOMETHING_ELSE' })).toBe(false)
-    expect(isCloudSyncError(null)).toBe(false)
+  it('says whether to try again, to ask the user, or neither', () => {
+    const those = (is: (e: unknown) => boolean): ErrorCode[] => Object.values(ErrorCode).filter(code => is({ code }))
+    expect(those(isRetryable).sort()).toEqual([
+      ErrorCode.ACCOUNT_UNAVAILABLE, ErrorCode.ACCOUNT_UNDETERMINED, ErrorCode.NETWORK_UNAVAILABLE,
+      ErrorCode.RATE_LIMITED, ErrorCode.TIMEOUT,
+    ].sort())
+    expect(those(requiresUserAction).sort()).toEqual([
+      ErrorCode.ACCOUNT_RESTRICTED, ErrorCode.AUTH_EXPIRED, ErrorCode.NOT_SIGNED_IN, ErrorCode.QUOTA_EXCEEDED,
+    ].sort())
+    expect(those(isCancelled)).toEqual([ErrorCode.CANCELLED])
+    for (const other of [null, undefined, 'ERR_TIMEOUT', new Error('x'), { code: 'EPIPE' }, { code: 7 }])
+      for (const is of [isCloudSyncError, isRetryable, requiresUserAction, isCancelled]) expect(is(other)).toBe(false)
   })
 })
 
 describe('normalizeError', () => {
-  it('preserves the native code and coerces stringified numbers', () => {
-    // iOS userInfo dictionaries arrive with numbers as strings.
-    const native = { code: 'ERR_RATE_LIMITED', message: 'slow down', retryAfterMs: '2500' }
-    const e = normalizeError(native, 'cloudKit')
-    expect(e.code).toBe(ErrorCode.RATE_LIMITED)
-    expect(e.retryAfterMs).toBe(2500)
-    expect(e.provider).toBe('cloudKit')
+  // `errorData` of a rejection keeps the NSError's dictionary nested under
+  // `userInfo`, and some paths of the bridge turn its numbers into strings.
+  it('reads what the native side says, from the top level first and then from userInfo', () => {
+    const nested = bridged({ userInfo: { ...INFO, retryAfterMs: '2500', actualBytes: '20' } })
+    expect(normalizeError(nested, 'icloudKV'))
+      .toMatchObject({ code: ErrorCode.CONFLICT, message: 'said so', ...INFO, cause: nested })
+
+    const failures = [{ key: 'k', error: new CloudSyncError(ErrorCode.TIMEOUT, 'late') }]
+    const other = Object.fromEntries(Object.entries(INFO).map(([name, v]) => [name, typeof v === 'number' ? 1 : 'x']))
+    expect(normalizeError(bridged({ ...INFO, failures, userInfo: other }))).toMatchObject({ ...INFO, failures })
   })
 
-  it('never swallows an unrecognised failure', () => {
-    const e = normalizeError(new Error('boom'), 'googleDrive')
-    expect(e.code).toBe(ErrorCode.UNKNOWN)
-    expect(e.message).toBe('boom')
-    expect(e.cause).toBeInstanceOf(Error)
+  it('makes do with an error that says little or nonsense', () => {
+    const odd = { code: 'ERR_UNKNOWN', userInfo: 'nope', failures: 'nope', retryAfterMs: 'soon', limitBytes: Infinity }
+    expect(normalizeError(odd, 'cloudKit')).toMatchObject({
+      message: 'ERR_UNKNOWN', provider: 'cloudKit', failures: undefined, retryAfterMs: undefined, limitBytes: undefined,
+    })
+    expect(normalizeError({ code: 'ERR_UNKNOWN', userInfo: null }).provider).toBeUndefined()
+  })
+
+  it('keeps an error it does not know as the cause, and one of its own as it is', () => {
+    const boom = new Error('boom')
+    expect(normalizeError(boom, 'googleDrive'))
+      .toMatchObject({ code: ErrorCode.UNKNOWN, message: 'boom', provider: 'googleDrive', cause: boom })
+    expect(normalizeError('just text')).toMatchObject({ code: ErrorCode.UNKNOWN, message: 'just text' })
+    const own = new CloudSyncError(ErrorCode.TIMEOUT, 'late')
+    expect(normalizeError(own, 'googleDrive')).toBe(own)
   })
 })
 
-describe('error classification', () => {
-  it.each([
-    [ErrorCode.NETWORK_UNAVAILABLE, true],
-    [ErrorCode.RATE_LIMITED, true],
-    [ErrorCode.NOT_SIGNED_IN, false],
-    [ErrorCode.QUOTA_EXCEEDED, false],
-  ])('isRetryable(%s) === %s', (code, expected) => {
-    expect(isRetryable(new CloudSyncError(code, 'x'))).toBe(expected)
+it('batchError says what the first failure said, and names all of them', () => {
+  const first = new CloudSyncError(ErrorCode.CONFLICT, 'changed', INFO)
+  const failures = [{ key: 'a', error: first }, { key: 'b', error: new CloudSyncError(ErrorCode.TIMEOUT, 'late') }]
+  expect(batchError(failures)).toMatchObject({
+    code: ErrorCode.CONFLICT, message: 'changed (and 1 more of this batch failed)', ...INFO, failures, cause: first,
   })
-
-  it.each([
-    [ErrorCode.NOT_SIGNED_IN, true],
-    [ErrorCode.AUTH_EXPIRED, true],
-    [ErrorCode.QUOTA_EXCEEDED, true],
-    [ErrorCode.NETWORK_UNAVAILABLE, false],
-  ])('requiresUserAction(%s) === %s', (code, expected) => {
-    expect(requiresUserAction(new CloudSyncError(code, 'x'))).toBe(expected)
-  })
-})
-
-describe('normalizeError and the bridge shape', () => {
-  // React Native builds the JS error with
-  // `Object.assign(new Error(message), errorData)`, and `errorData` keeps the
-  // NSError dictionary nested under `userInfo` rather than spreading it. Reading
-  // only the top level meant every field the native layer attaches was dropped.
-  it('reads the fields iOS nests under userInfo', () => {
-    const bridged = Object.assign(new Error('too big'), {
-      code: 'ERR_PAYLOAD_TOO_LARGE',
-      userInfo: { limitBytes: 1048576, actualBytes: 2097152 },
-    })
-
-    const e = normalizeError(bridged, 'cloudKit')
-
-    expect(e.code).toBe(ErrorCode.PAYLOAD_TOO_LARGE)
-    expect(e.limitBytes).toBe(1048576)
-    expect(e.actualBytes).toBe(2097152)
-  })
-
-  it('carries a CONFLICT serverValue up from userInfo so the app can merge', () => {
-    // Documented as the whole point of the CONFLICT code, and undefined on iOS
-    // for as long as the nested dictionary went unread.
-    const bridged = Object.assign(new Error('newer on server'), {
-      code: 'ERR_CONFLICT',
-      userInfo: { serverValue: '{"text":"theirs"}' },
-    })
-
-    expect(normalizeError(bridged).serverValue).toBe('{"text":"theirs"}')
-  })
-
-  it('coerces a stringified retry hint out of userInfo', () => {
-    const bridged = Object.assign(new Error('slow down'), {
-      code: 'ERR_RATE_LIMITED',
-      userInfo: { retryAfterMs: '90000' },
-    })
-
-    expect(normalizeError(bridged).retryAfterMs).toBe(90_000)
-  })
-
-  it('prefers a top-level field over the nested copy', () => {
-    const bridged = Object.assign(new Error('slow down'), {
-      code: 'ERR_RATE_LIMITED',
-      retryAfterMs: 1000,
-      userInfo: { retryAfterMs: 90_000 },
-    })
-
-    expect(normalizeError(bridged).retryAfterMs).toBe(1000)
-  })
-
-  it('is unbothered by a userInfo that is not an object', () => {
-    const bridged = { code: 'ERR_UNKNOWN', message: 'x', userInfo: 'nope' }
-    expect(normalizeError(bridged).code).toBe(ErrorCode.UNKNOWN)
-  })
+  expect(batchError(failures.slice(0, 1)).message).toBe('changed')
 })

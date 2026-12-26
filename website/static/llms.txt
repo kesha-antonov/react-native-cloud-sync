@@ -23,6 +23,7 @@ npx expo install react-native-cloud-sync
 - [React hooks](https://kesha-antonov.com/react-native-cloud-sync/hooks): useCloudItem, useAccountStatus, usePendingWrites
 - [Error handling](https://kesha-antonov.com/react-native-cloud-sync/errors): typed error codes and when to retry
 - [Encryption](https://kesha-antonov.com/react-native-cloud-sync/encryption): what each cloud encrypts and adding your own codec
+- [Security](https://kesha-antonov.com/react-native-cloud-sync/security): hosts contacted, what stays on the device, and what the app has to look after
 - [Recipes](https://kesha-antonov.com/react-native-cloud-sync/recipes): backup and restore, Apple ID switches, offline-first writes
 - [API reference](https://kesha-antonov.com/react-native-cloud-sync/api): every export, option, error code and type
 - [Testing](https://kesha-antonov.com/react-native-cloud-sync/testing): fault injection with the in-memory provider in Jest

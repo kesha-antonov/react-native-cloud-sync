@@ -1,8 +1,13 @@
-import { batchError, type BatchFailure, CloudSyncError, ErrorCode, isCloudSyncError, timedOut } from '../errors'
+import {
+  batchError, type BatchFailure, cancelled, CloudSyncError, ErrorCode, isCloudSyncError, isRetryable, normalizeError,
+  requiresUserAction, timedOut,
+} from '../errors'
 import { byteLength } from './bytes'
 import { chunk } from './concurrency'
-import { clampRetryAfterMs } from './records'
-import { abortableRequest } from './timeout'
+import { assertValue } from './keys'
+import { isNetworkFailure } from './networkFailure'
+import { clampRetryAfterMs, withoutSecrets } from './records'
+import { abortableRequest, callApp, isRecent, isTimeout } from './timeout'
 
 /** Default request timeout. Generous, because a large record on a slow link is normal. */
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -39,8 +44,26 @@ export interface CloudKitRestConfig {
    */
   apiToken: string
   environment: 'development' | 'production'
-  /** Returns the stored `ckWebAuthToken`, or null when the user has not signed in. */
+  /**
+   * Returns the stored `ckWebAuthToken`, or null when the user has not signed in.
+   *
+   * What it rejects with counts as nobody being signed in, except for a failure
+   * of the network, where an app keeps the token on a server of its own. The
+   * user is still there then, and their writes are queued.
+   */
   getAuthToken: () => Promise<string | null> | string | null
+  /**
+   * Who is signed in, as the app knows it: any id that stays the same for one
+   * Apple ID and differs for another, for example your own user id. Null when
+   * nobody is.
+   *
+   * The store uses the id to keep a write queued for one user out of another
+   * user's database. Without this the client asks CloudKit for the user record
+   * name behind the token, once per sign-in, which needs the network: a write
+   * that fails offline before that cannot be told from one made under the
+   * account before. With this the answer is there at once.
+   */
+  getAccountId?: () => Promise<string | null> | string | null
   /**
    * Called with the token to use from now on. Store it where `getAuthToken`
    * reads from.
@@ -57,7 +80,9 @@ export interface CloudKitRestConfig {
   onAuthTokenChanged?: (token: string) => Promise<void> | void
   /**
    * Called when CloudKit reports the token is no longer usable, so the host can
-   * clear it and prompt for re-auth.
+   * clear it and prompt for re-auth. Once per token, however many requests come
+   * back refused with it. Until `getAuthToken` returns another one the provider
+   * reports itself signed out.
    *
    * This fires more often than you might expect: a `ckWebAuthToken` expires
    * after 30 minutes, or 2 weeks if the user ticked "Keep me signed in" during
@@ -83,6 +108,9 @@ export interface CloudKitRestConfig {
    * React Native's `fetch` has no timeout of its own, so without this a socket
    * that never answers hangs the operation forever - and `isReachable()` is on
    * the path of every read, so one hung probe stalls the whole store.
+   *
+   * Also how long the functions given here may take to answer. Requests wait
+   * for one another, and so for them. With 0 or `Infinity` there is no limit.
    */
   timeoutMs?: number
 }
@@ -112,6 +140,25 @@ export interface CloudKitAssetDescriptor {
   downloadURL?: string
 }
 
+/**
+ * A sign-in to CloudKit, noted at one moment. A call that is given one belongs
+ * to it, however late it starts. See {@link CloudKitRestClient.begin}.
+ */
+export interface CloudKitPin {
+  /** Which session of the client it was, {@link NOBODY} when signed out. */
+  readonly session: Promise<number>
+  /** Who the app said was signed in at that moment, where it says. */
+  readonly account?: Promise<string | null>
+}
+
+/** The session number while nobody has signed in. The first sign-in is number 1. */
+const NOBODY = 0
+
+interface SignIn {
+  token: string
+  session: number
+}
+
 /** Apple's documented maximum number of operations in one request. */
 const MAX_BATCH = 200
 
@@ -124,6 +171,22 @@ const MAX_BATCH = 200
 const MAX_BATCH_BYTES = 2 * 1024 * 1024
 
 export const RECORD_TYPE_DEFAULT = 'KVBlob'
+
+/**
+ * The record zone the key-value records live in, here and on the native path.
+ *
+ * Not the default zone, which works through a batch one record at a time:
+ * about 85 ms a record saved and 125 ms a record deleted, measured, against 7
+ * and 40 in a zone of the app's own. Two hundred saves take a second and a
+ * half there instead of seventeen.
+ *
+ * Nobody has to set it up: the first save of a user makes it. Until then it is
+ * not there, which to a read, a delete and a listing is an empty store. Assets
+ * stay where the caller puts them, the default zone unless told otherwise.
+ */
+export const KV_ZONE = 'RNCloudSync'
+
+const KV_ZONE_ID = { zoneName: KV_ZONE }
 
 /**
  * Record-name prefix for `cloudKitEncrypted`.
@@ -157,9 +220,22 @@ interface CloudKitRecordResult {
   recordChangeTag?: string
 }
 
+/** One zone of a `changes/zone` answer: a page of its change feed. */
+interface CloudKitZoneResult {
+  zoneID?: { zoneName?: string }
+  serverErrorCode?: string
+  reason?: string
+  retryAfter?: number
+  /** What changed, oldest first. A removed record has `deleted` and no type. */
+  records?: (CloudKitRecordResult & { deleted?: boolean })[]
+  /** Where the next page starts. */
+  syncToken?: string
+  moreComing?: boolean
+}
+
 interface CloudKitResponse {
   records?: CloudKitRecordResult[]
-  zones?: { zoneID?: { zoneName?: string } }[]
+  zones?: CloudKitZoneResult[]
   /**
    * Top-level error fields. Critically, an `AUTHENTICATION_REQUIRED` response is
    * HTTP 421 carrying these at the ROOT with **no `records` array** - so any
@@ -176,7 +252,24 @@ interface CloudKitResponse {
   continuationMarker?: string
   /** Present only on an `/assets/upload` response. */
   tokens?: { recordName?: string; fieldName?: string; url?: string }[]
+  /** Present only on a `users/caller` response. */
+  userRecordName?: unknown
 }
+
+/** An answer, and the token of the sign-in it was given to. An error in it may be about that one. */
+type Answered = CloudKitResponse & { sent: string }
+
+/** A response as it came in, and the token its session uses from now on. */
+interface Exchange {
+  status: number
+  ok: boolean
+  /** Null when it is no JSON. */
+  json: CloudKitResponse | null
+  token: string
+}
+
+/** What CloudKit says about a request, a record or a zone that went wrong. */
+type CloudKitFailure = Pick<CloudKitResponse, 'serverErrorCode' | 'reason' | 'retryAfter'>
 
 /** Response headers that carry the replacement token, in the order CloudKit JS reads them. */
 const TOKEN_HEADERS = ['X-Apple-CloudKit-Web-Auth-Token', 'X-Apple-CloudKit-Session']
@@ -184,8 +277,18 @@ const TOKEN_HEADERS = ['X-Apple-CloudKit-Web-Auth-Token', 'X-Apple-CloudKit-Sess
 /** How many spent tokens to remember. Only a handful can still be in the app's storage. */
 const MAX_SPENT_TOKENS = 50
 
+/** For how many sign-ins to remember whose they were. What still runs belongs to the last few. */
+const MAX_CALLERS = 10
+
 /** How long a reachability answer is reused. See {@link CloudKitRestClient.isReachable}. */
 const REACHABILITY_TTL_MS = 30_000
+
+/**
+ * How long a token CloudKit has refused counts as nobody being signed in,
+ * without asking again. A session that has ended does not come back, but a
+ * token refused by mistake is tried again after this.
+ */
+const REFUSED_TOKEN_TTL_MS = 5 * 60_000
 
 /** Failures that mean no request can work until the user signs in or the setup is fixed. */
 const SIGNED_OUT_CODES = new Set<string>([
@@ -196,16 +299,45 @@ const SIGNED_OUT_CODES = new Set<string>([
 
 const UNKNOWN_RECORD_TYPE = /(did not find|unknown) record type/i
 
+/** Documented failures that say nothing about whether the zone is there. */
+const NOT_ABOUT_THE_ZONE = new Set<string>([
+  'ACCESS_DENIED',
+  'ATOMIC_ERROR',
+  'AUTHENTICATION_FAILED',
+  'AUTHENTICATION_REQUIRED',
+  'CONFLICT',
+  'EXISTS',
+  'INTERNAL_ERROR',
+  'QUOTA_EXCEEDED',
+  'THROTTLED',
+  'TRY_AGAIN_LATER',
+  'UNIQUE_FIELD_ERROR',
+  'VALIDATING_REFERENCE_ERROR',
+  'ZONE_BUSY',
+])
+
+/** What an answer says about the key-value zone. */
+type ZoneState = 'there' | 'missing' | 'unclear'
+
 interface ModifyOperation {
-  operationType: string
-  record: { recordType: string; recordName: string; fields?: Record<string, { value: unknown }> }
+  operationType: 'forceUpdate' | 'update' | 'forceDelete'
+  record: {
+    recordType: string
+    recordName: string
+    recordChangeTag?: string
+    fields?: Record<string, { value: unknown }>
+  }
 }
 
-/** Record name used only to prove the container is reachable and authenticated. */
-const AVAILABILITY_PROBE_RECORD = '__rncs_availability_probe__'
+/**
+ * Record name used only to prove the container is reachable and authenticated.
+ * Apple rules out names that begin with an underscore.
+ */
+const AVAILABILITY_PROBE_RECORD = 'rncs-availability-probe'
 
 export class CloudKitRestClient {
   private readonly config: CloudKitRestConfig
+  private readonly limitMs: number
   private reachability: { at: number; ok: boolean } | null = null
   private probing: Promise<boolean> | null = null
 
@@ -217,24 +349,69 @@ export class CloudKitRestClient {
   private supplied: string | null = null
   /** Counts sign-ins, so that a late answer can be told to be about an earlier one. */
   private session = 0
+  /** What {@link sessionNow} gives in this turn. */
+  private latest: Promise<number> | null = null
   /** Settles when the request before has finished with the token. */
   private tail: Promise<void> = Promise.resolve()
+  /** The sign-in in which the server was already asked whether the zone is there. */
+  private zoneAsked = -1
+  /** Whose the latest sign-ins are, by session, as CloudKit answered. Asked once for each. */
+  private readonly callers = new Map<number, Promise<string | null>>()
+  /** The last token of the sign-ins that ended before CloudKit had said whose they were. */
+  private readonly ended = new Map<number, string>()
+  /** The token `onAuthExpired` was last called about, and when CloudKit last refused it. */
+  private refused: { token: string; at: number } | null = null
+  /**
+   * Record types whose query CloudKit has refused, so the next listing does not
+   * spend a request on asking again. See {@link CloudKitRestClient.queryRecordNames}.
+   */
+  private readonly unindexed = new Set<string>()
 
   constructor(config: CloudKitRestConfig) {
     this.config = config
+    const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.limitMs = timeoutMs > 0 ? timeoutMs : Infinity
   }
 
-  private baseUrl(): string {
+  private baseUrl(database: 'private' | 'public' = 'private'): string {
     const { containerIdentifier, environment } = this.config
     return `https://api.apple-cloudkit.com/database/1/${encodeURIComponent(containerIdentifier)}/`
-      + `${encodeURIComponent(environment)}/private`
+      + `${encodeURIComponent(environment)}/${database}`
   }
 
-  private get fetch(): typeof fetch {
-    return this.config.fetchImpl ?? globalThis.fetch
+  /**
+   * Called as a plain function, never as a method of this client: a browser's
+   * `fetch` refuses any receiver but its own window ("Illegal invocation").
+   */
+  private callFetch(url: string, init: RequestInit): Promise<Response> {
+    const impl = this.config.fetchImpl ?? globalThis.fetch
+    return impl(url, init)
   }
 
-  private async requireAuthToken(): Promise<string> {
+  /**
+   * The sign-in an operation starts in. Each request it makes later is checked
+   * against it, see {@link post}: requests wait for one another, a batch is
+   * several of them, and the app may hand over another user's token before the
+   * last one is sent.
+   *
+   * The key-value calls take one as their last argument, for a caller whose
+   * operation began earlier than the call. The app is asked for its token
+   * before this returns.
+   */
+  begin(): CloudKitPin {
+    const account = this.config.getAccountId == null ? undefined : this.askApp()
+    const session = this.config.apiToken
+      // Notices a sign-in the app has made since the last request.
+      ? this.current().then(current => current?.session ?? NOBODY)
+      : Promise.resolve(NOBODY)
+    // Looked at by the operation's first request. Until then nobody listens,
+    // which is not the same as nobody ever will.
+    account?.catch(() => undefined)
+    session.catch(() => undefined)
+    return { account, session }
+  }
+
+  private async requireSignIn(): Promise<SignIn> {
     if (!this.config.apiToken)
       throw new CloudSyncError(
         ErrorCode.CONTAINER_MISCONFIGURED,
@@ -243,33 +420,51 @@ export class CloudKitRestClient {
         { provider: 'cloudKit' }
       )
 
-    const token = await this.currentToken()
-    if (token == null)
-      throw new CloudSyncError(
-        ErrorCode.NOT_SIGNED_IN,
-        '[RNCloudSync] No CloudKit web auth token. The user must sign in with their '
-        + 'Apple ID before the private database can be reached.',
-        { provider: 'cloudKit' }
-      )
-
-    return token
+    const current = await this.current()
+    if (current == null) throw nobodySignedIn()
+    return current
   }
 
-  /** The newest token of the session the app is in, or null when it is signed out. */
-  private async currentToken(): Promise<string | null> {
-    const supplied = await this.config.getAuthToken()
+  /**
+   * The newest token of the session the app is in, or null when it is signed out.
+   *
+   * With the number of that session, and only ever together: by the time the
+   * caller goes on, somebody else may have found another user signed in.
+   */
+  private async current(): Promise<SignIn | null> {
+    let supplied: string | null
+    try {
+      supplied = await callApp(() => this.config.getAuthToken(), this.limitMs, 'cloudKit')
+    }
+    catch (e) {
+      throw noToken(e)
+    }
     if (!supplied) return null
     const repeated = supplied === this.supplied
     this.supplied = supplied
-    if (this.token != null && (repeated || this.spentTokens.has(supplied))) return this.token
+    if (this.token != null && (repeated || this.spentTokens.has(supplied)))
+      return { token: this.token, session: this.session }
 
     if (supplied !== this.token) {
+      if (this.token != null) void this.keepEnded(this.session, this.token)
       this.session += 1
       // A token this client has never seen: a new sign-in.
       this.token = supplied
       this.reachability = null
+      // The tokens spent so far were the previous sign-in's. Kept, one of them
+      // handed over again later, by an app that stores a token per profile for
+      // example, would be answered with the token of whoever is signed in then.
+      this.spentTokens.clear()
     }
-    return supplied
+    return { token: supplied, session: this.session }
+  }
+
+  /** Keeps the token of a sign-in that is over for {@link callerOf}, no longer than that needs it. */
+  private async keepEnded(session: number, token: string): Promise<void> {
+    if (this.config.getAccountId != null) return
+    this.ended.set(session, token)
+    this.ended.delete(session - MAX_CALLERS)
+    if (await this.callers.get(session)?.catch(() => null) != null) this.ended.delete(session)
   }
 
   /**
@@ -289,7 +484,7 @@ export class CloudKitRestClient {
       this.spentTokens.delete(this.spentTokens.values().next().value!)
     this.token = next
     try {
-      await this.config.onAuthTokenChanged?.(next)
+      await callApp(() => this.config.onAuthTokenChanged?.(next), this.limitMs, 'cloudKit')
     }
     catch (e) {
       // The session goes on without it; only a restart will need a sign-in.
@@ -301,7 +496,7 @@ export class CloudKitRestClient {
   /** Whether the app is still in the session this token belongs to. */
   private async isCurrent(token: string): Promise<boolean> {
     try {
-      return await this.currentToken() === token
+      return (await this.current())?.token === token
     }
     catch {
       // `getAuthToken` failed, which says nothing about a sign-out.
@@ -334,109 +529,58 @@ export class CloudKitRestClient {
   /**
    * `sent` is the token that was refused. When the user has signed in again
    * since, the answer is about the old session and must not end the new one.
+   *
+   * The app is told once per token. One ended session comes back refused many
+   * times: requests wait for one another and fail in a row, and a store asks
+   * whether CloudKit is there before every operation and on every flush. A
+   * sign-in prompt for each of those would never go away.
    */
-  private async handleAuthExpired(sent?: string): Promise<void> {
-    if (sent != null && !(await this.isCurrent(sent))) return
-    this.reachability = { at: Date.now(), ok: false }
+  private async handleAuthExpired(sent: string): Promise<void> {
+    if (!(await this.isCurrent(sent))) return
+    const now = Date.now()
+    this.reachability = { at: now, ok: false }
+    const told = this.refused?.token === sent
+    this.refused = { token: sent, at: now }
+    if (told) return
     try {
-      await this.config.onAuthExpired?.()
-      // The callback may have signed the user in again.
-      await this.currentToken()
+      await callApp(() => this.config.onAuthExpired?.(), this.limitMs, 'cloudKit')
     }
     catch (e) {
       // The caller needs to hear that auth expired, not that the prompt failed.
-      console.error('[RNCloudSync] onAuthExpired threw.', e)
+      // One that is still open has not failed.
+      if (!isTimeout(e)) console.error('[RNCloudSync] onAuthExpired threw.', e)
     }
+    // The callback may have signed the user in again.
+    await this.current().catch(() => null)
+  }
+
+  /** What went wrong with a part of a request, see {@link errorOf}. */
+  private async toError(failure: CloudKitFailure, sent: string, serverValue?: string | null): Promise<CloudSyncError> {
+    return await this.heard(errorOf(failure, serverValue), sent)
+  }
+
+  /** Passes on an error, after seeing to it if it says that the session of the token `sent` is over. */
+  private async heard(error: CloudSyncError, sent: string): Promise<CloudSyncError> {
+    if (error.code === ErrorCode.AUTH_EXPIRED) await this.handleAuthExpired(sent)
+    return error
   }
 
   /**
-   * Maps a CloudKit `serverErrorCode` onto the package's shared vocabulary.
-   * Codes are from Apple's CloudKit Web Services error reference.
+   * One request of the operation `pin` stands for. Under another sign-in than
+   * that began in nothing is sent. The caller hears that somebody else is there
+   * where that can be told, and otherwise that it may try again.
    */
-  private async toError(
-    code: string | undefined,
-    reason: string | undefined,
-    retryAfter: number | undefined,
-    serverValue?: string | null,
-    sent?: string
-  ): Promise<CloudSyncError> {
-    const message = `[RNCloudSync] CloudKit: ${code ?? 'unknown'}${reason ? ` - ${reason}` : ''}`
-    const provider = 'cloudKit'
-    const base = { provider, serverErrorCode: code }
-
-    switch (code) {
-      case 'AUTHENTICATION_REQUIRED':
-      case 'AUTHENTICATION_FAILED':
-        await this.handleAuthExpired(sent)
-        return new CloudSyncError(ErrorCode.AUTH_EXPIRED, message, base)
-      case 'ACCESS_DENIED':
-        // A permission failure, not a dead token: CloudKit sends it when the
-        // authenticated user lacks rights to the record type, zone or database
-        // (security roles set up wrong in the CloudKit Console). Treating it as
-        // expired auth signed the user out, and re-signing in changes nothing.
-        return new CloudSyncError(ErrorCode.CONTAINER_MISCONFIGURED, message, base)
-      case 'QUOTA_EXCEEDED':
-        return new CloudSyncError(ErrorCode.QUOTA_EXCEEDED, message, base)
-      case 'THROTTLED':
-      case 'TRY_AGAIN_LATER':
-      case 'ZONE_BUSY':
-      case 'INTERNAL_ERROR':
-        // All passing trouble on their side. Left unclassified, INTERNAL_ERROR
-        // made the store give up on a write instead of trying it again.
-        return new CloudSyncError(ErrorCode.RATE_LIMITED, message, {
-          ...base,
-          retryAfterMs: typeof retryAfter === 'number' ? clampRetryAfterMs(retryAfter * 1000) : undefined,
-        })
-      case 'CONFLICT':
-        return new CloudSyncError(ErrorCode.CONFLICT, message, { ...base, serverValue })
-      case 'BAD_REQUEST':
-      case 'ZONE_NOT_FOUND':
-        return new CloudSyncError(ErrorCode.CONTAINER_MISCONFIGURED, message, base)
-      default:
-        return new CloudSyncError(ErrorCode.UNKNOWN, message, base)
-    }
-  }
-
-  /**
-   * HTTP-status classification for a response with no CloudKit error envelope
-   * of its own to inspect - `post()`'s fallback tail, and the raw asset-bytes
-   * transfer, which talks to an opaque single-use upload/download URL rather
-   * than a `/records/...` JSON endpoint.
-   */
-  private async classifyHttpStatus(status: number, sent?: string): Promise<CloudSyncError> {
-    if (status === 401 || status === 421) {
-      await this.handleAuthExpired(sent)
-      return new CloudSyncError(
-        ErrorCode.AUTH_EXPIRED,
-        `[RNCloudSync] CloudKit returned HTTP ${status}; the web auth token is no longer valid.`,
-        { provider: 'cloudKit' }
-      )
-    }
-    if (status === 429 || (status >= 500 && status <= 504 && status !== 501))
-      return new CloudSyncError(
-        ErrorCode.RATE_LIMITED,
-        `[RNCloudSync] CloudKit returned HTTP ${status}.`,
-        { provider: 'cloudKit' }
-      )
-
-    return new CloudSyncError(
-      ErrorCode.UNKNOWN,
-      `[RNCloudSync] CloudKit returned HTTP ${status}.`,
-      { provider: 'cloudKit' }
-    )
-  }
-
-  private async post(path: string, body: unknown): Promise<CloudKitResponse> {
-    const { status, ok, json, token } = await this.inTurn(() => this.exchange(path, JSON.stringify(body)))
-
-    // Top-level error dict. This is the branch cryptoc's port could never
-    // reach - 421 responses carry no `records`, so an error nested-lookup misses
-    // it entirely. Check the root BEFORE looking at per-record results.
-    if (json?.serverErrorCode != null)
-      throw await this.toError(json.serverErrorCode, json.reason, json.retryAfter, undefined, token)
-
-    // HTTP-level failure with no parseable CloudKit error body.
-    if (!ok) throw await this.classifyHttpStatus(status, token)
+  private async post(pin: CloudKitPin, path: string, body: unknown): Promise<Answered> {
+    const session = await pin.session
+    const answer = await this.inTurn(async () => {
+      const token = await this.tokenIn(session)
+      return token == null ? null : await this.exchange(token, path, JSON.stringify(body))
+    })
+    // Found out after the turn is over, since asking CloudKit who it is takes one as well.
+    if (answer == null) throw await this.isStillThere(pin) === false ? anotherUser() : anotherSignIn()
+    const { json, token } = answer
+    const error = failureIn(answer)
+    if (error != null) throw await this.heard(error, token)
 
     // Not an empty answer: reading it as one reported every key asked for as absent.
     if (json == null)
@@ -448,16 +592,29 @@ export class CloudKitRestClient {
 
     // Reached and authenticated, which is all the probe would have found out.
     this.reachability = { at: Date.now(), ok: true }
-    return json
+    return { ...json, sent: token }
   }
 
+  /**
+   * The token of the sign-in `session`, or null when another one has begun
+   * since. What began while nobody was signed in is nobody's, whoever has come
+   * meanwhile.
+   */
+  private async tokenIn(session: number): Promise<string | null> {
+    const current = await this.requireSignIn()
+    if (session === NOBODY) throw nobodySignedIn()
+    return current.session === session ? current.token : null
+  }
+
+  /** One round trip. Without a `body` it is a GET. */
   private async exchange(
+    token: string,
     path: string,
-    body: string
-  ): Promise<{ status: number; ok: boolean; json: CloudKitResponse | null; token: string }> {
-    const token = await this.requireAuthToken()
+    body: string | null,
+    database: 'private' | 'public' = 'private'
+  ): Promise<Exchange> {
     const url
-      = `${this.baseUrl()}${path}`
+      = `${this.baseUrl(database)}${path}`
         + `?ckAPIToken=${encodeURIComponent(this.config.apiToken)}`
         + `&ckWebAuthToken=${encodeURIComponent(token)}`
 
@@ -468,16 +625,13 @@ export class CloudKitRestClient {
     try {
       const { res, text } = await abortableRequest(
         async (init) => {
-          const response = await this.fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body,
-            ...init,
-          })
+          const response = await this.callFetch(url, body == null
+            ? { method: 'GET', ...init }
+            : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, ...init })
           adopting = this.adoptToken(response, token)
           return { res: response, text: await response.text() }
         },
-        this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        this.limitMs,
         'cloudKit'
       )
       return { status: res.status, ok: res.ok, json: parseResponse(text), token: await adopting }
@@ -496,8 +650,109 @@ export class CloudKitRestClient {
     }
   }
 
-  async getRecord(recordName: string, recordType = RECORD_TYPE_DEFAULT): Promise<string | null> {
-    return (await this.getRecordWithMeta(recordName, recordType))?.value ?? null
+  /**
+   * A request about records of the key-value zone. Null when the zone is not
+   * there and the request is not one to make it: there is nothing to find.
+   *
+   * The zone exists once somebody has saved to it, so a save that finds none
+   * makes it and goes again. Apple documents `ZONE_NOT_FOUND` and not where in
+   * the response it appears, so the root and the records are both read. Should
+   * a missing zone ever be told some other way, the first failure of a sign-in
+   * that may be about the zone has the server asked, once. Nothing is sent a
+   * second time unless the zone was not there, so no write is repeated that
+   * may have gone through.
+   */
+  private async inZone(
+    pin: CloudKitPin, path: string, body: Record<string, unknown>, creates = false
+  ): Promise<Answered | null> {
+    const session = await pin.session
+    const send = async (): Promise<Answered> => await this.post(pin, path, { ...body, zoneID: KV_ZONE_ID })
+
+    let json: Answered | null = null
+    let failure: unknown
+    let state: ZoneState
+    try {
+      json = await send()
+      state = zoneStateOf(json.records ?? [], creates)
+    }
+    catch (e) {
+      failure = e
+      state = zoneStateOfError(e)
+    }
+    const asItWas = (): Answered | null => {
+      if (json == null) throw failure
+      return json
+    }
+
+    if (state === 'there') return asItWas()
+    if (state === 'unclear') {
+      if (this.zoneAsked === session) return asItWas()
+      this.zoneAsked = session
+      if (await this.hasZone(pin)) return asItWas()
+    }
+
+    // The zone is not there.
+    if (!creates) return state === 'missing' ? json : null
+    await this.createZone(pin)
+    return await send()
+  }
+
+  /** Whether the key-value zone is there. True as well when the server does not say. */
+  private async hasZone(pin: CloudKitPin): Promise<boolean> {
+    try {
+      const json = await this.post(pin, '/zones/lookup', { zones: [KV_ZONE_ID] })
+      return !isAbsent(json.zones?.[0]?.serverErrorCode)
+    }
+    catch (e) {
+      return !(isCloudSyncError(e) && isMissingZone(e.serverErrorCode))
+    }
+  }
+
+  /** Makes the key-value zone. One that is already there is left as it is. */
+  private async createZone(pin: CloudKitPin): Promise<void> {
+    try {
+      const json = await this.post(pin, '/zones/modify', {
+        operations: [{ operationType: 'create', zone: { zoneID: KV_ZONE_ID } }],
+      })
+      const result = json.zones?.[0]
+      if (result?.serverErrorCode != null) throw await this.toError(result, json.sent)
+    }
+    catch (e) {
+      // Another device, or another tab, made it meanwhile.
+      if (isCloudSyncError(e) && e.serverErrorCode === 'EXISTS') return
+      throw e
+    }
+  }
+
+  /**
+   * The record, or null when there is none: in the key-value zone, or in the
+   * default one, where the assets and the availability probe are.
+   */
+  private async lookupOne(
+    pin: CloudKitPin, recordName: string, zoned: boolean
+  ): Promise<CloudKitRecordResult | null> {
+    const body = { records: [{ recordName }] }
+    const json = zoned
+      ? await this.inZone(pin, '/records/lookup', body)
+      : await this.post(pin, '/records/lookup', body)
+    if (json == null) return null
+
+    const record = resultFor(json, recordName)
+    if (record.serverErrorCode == null) return record
+    // A record that simply is not there is a normal outcome, not a failure.
+    // Note the real code is NOT_FOUND - `UNKNOWN_ITEM` is a CloudKit
+    // *framework* code and never appears in Web Services responses, so
+    // matching on it (as cryptoc did) silently misclassifies every miss.
+    if (isAbsent(record.serverErrorCode)) return null
+    throw await this.toError(record, json.sent)
+  }
+
+  async getRecord(
+    recordName: string,
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
+  ): Promise<string | null> {
+    return (await this.getRecordWithMeta(recordName, recordType, pin))?.value ?? null
   }
 
   /**
@@ -510,22 +765,11 @@ export class CloudKitRestClient {
    */
   async getRecordWithMeta(
     recordName: string,
-    recordType = RECORD_TYPE_DEFAULT
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
   ): Promise<{ value: string; modifiedAt?: number; recordChangeTag?: string } | null> {
-    const json = await this.post('/records/lookup', {
-      records: [{ recordName }],
-    })
-
-    const record = lookupResult(json, recordName)
-
-    if (record.serverErrorCode != null) {
-      // A record that simply is not there is a normal outcome, not a failure.
-      // Note the real code is NOT_FOUND - `UNKNOWN_ITEM` is a CloudKit
-      // *framework* code and never appears in Web Services responses, so
-      // matching on it (as cryptoc did) silently misclassifies every miss.
-      if (record.serverErrorCode === 'NOT_FOUND') return null
-      throw await this.toError(record.serverErrorCode, record.reason, record.retryAfter)
-    }
+    const record = await this.lookupOne(pin, recordName, true)
+    if (record == null) return null
     assertRecordType(record, recordType)
 
     const value = record.fields?.[VALUE_FIELD]?.value
@@ -551,9 +795,10 @@ export class CloudKitRestClient {
    */
   async getRecords(
     recordNames: string[],
-    recordType = RECORD_TYPE_DEFAULT
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
   ): Promise<(string | null)[]> {
-    return (await this.getRecordsWithMeta(recordNames, recordType)).map(r => r?.value ?? null)
+    return (await this.getRecordsWithMeta(recordNames, recordType, pin)).map(r => r?.value ?? null)
   }
 
   /**
@@ -563,16 +808,20 @@ export class CloudKitRestClient {
    */
   async getRecordsWithMeta(
     recordNames: string[],
-    recordType = RECORD_TYPE_DEFAULT
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
   ): Promise<({ value: string; modifiedAt?: number; recordChangeTag?: string } | null)[]> {
     if (recordNames.length === 0) return []
 
     const found = new Map<string, { value: string; modifiedAt?: number; recordChangeTag?: string }>()
+    const failures: BatchFailure[] = []
 
     for (const batch of chunk(recordNames, MAX_BATCH)) {
-      const json = await this.post('/records/lookup', {
+      const json = await this.inZone(pin, '/records/lookup', {
         records: batch.map(recordName => ({ recordName })),
       })
+      // No zone, so none of these is there, nor any of the rest.
+      if (json == null) break
 
       const answered = new Set<string>()
       for (const [i, record] of (json.records ?? []).entries()) {
@@ -583,10 +832,15 @@ export class CloudKitRestClient {
         if (record.serverErrorCode != null) {
           // Absent is absent, per record - one missing key must not fail the
           // whole batch the way an atomic *write* legitimately does.
-          if (record.serverErrorCode === 'NOT_FOUND') continue
-          throw await this.toError(record.serverErrorCode, record.reason, record.retryAfter)
+          if (!isAbsent(record.serverErrorCode))
+            failures.push({ key: recordName, error: await this.toError(record, json.sent) })
+          continue
         }
-        assertRecordType(record, recordType)
+        const foreign = foreignRecord(record, recordType)
+        if (foreign != null) {
+          failures.push({ key: recordName, error: foreign })
+          continue
+        }
         const value = record.fields?.[VALUE_FIELD]?.value
         if (typeof value === 'string')
           found.set(recordName, {
@@ -597,10 +851,11 @@ export class CloudKitRestClient {
             recordChangeTag: record.recordChangeTag,
           })
       }
-      const unanswered = batch.find(recordName => !answered.has(recordName))
-      if (unanswered != null) throw noAnswer(unanswered)
+      for (const recordName of batch)
+        if (!answered.has(recordName)) failures.push({ key: recordName, error: noAnswer(recordName) })
     }
 
+    if (failures.length > 0) throw batchError(failures)
     return recordNames.map(name => found.get(name) ?? null)
   }
 
@@ -614,8 +869,10 @@ export class CloudKitRestClient {
    */
   async saveRecords(
     entries: [string, string][],
-    recordType = RECORD_TYPE_DEFAULT
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
   ): Promise<void> {
+    for (const [recordName, value] of entries) assertValue(recordName, value, 'cloudKit')
     const sized = entries.map(([recordName, value]) => ({
       recordName, value, bytes: assertRecordSize(value, `'${recordName}'`),
     }))
@@ -623,24 +880,29 @@ export class CloudKitRestClient {
     await this.modifyMany(chunkBySize(sized).map(batch => batch.map(({ recordName, value }) => ({
       operationType: 'forceUpdate',
       record: { recordType, recordName, fields: { [VALUE_FIELD]: { value } } },
-    }))))
+    }))), true, pin)
   }
 
   /** Deletes many records, with the same per-record rules. */
-  async deleteRecords(recordNames: string[], recordType = RECORD_TYPE_DEFAULT): Promise<void> {
+  async deleteRecords(
+    recordNames: string[],
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
+  ): Promise<void> {
     await this.modifyMany(chunk(recordNames, MAX_BATCH).map(batch => batch.map(recordName => ({
       operationType: 'forceDelete',
       record: { recordType, recordName },
-    }))))
+    }))), false, pin)
   }
 
-  private async modifyMany(batches: ModifyOperation[][]): Promise<void> {
+  /** `saves` tells a write, which makes the zone it needs, from a delete, which has nothing to remove without one. */
+  private async modifyMany(batches: ModifyOperation[][], saves: boolean, pin: CloudKitPin): Promise<void> {
     const failures: BatchFailure[] = []
 
     for (const [index, operations] of batches.entries()) {
-      let json: CloudKitResponse
+      let json: Answered | null
       try {
-        json = await this.post('/records/modify', { atomic: false, operations })
+        json = await this.inZone(pin, '/records/modify', { atomic: false, operations }, saves)
       }
       catch (e) {
         // Nothing written yet: the whole call failed. Later on, only what is left did.
@@ -649,18 +911,22 @@ export class CloudKitRestClient {
           failures.push({ key: record.recordName, error: e })
         break
       }
+      // No zone, so nothing to delete, here or in the batches after.
+      if (json == null) break
 
+      const answered = new Set<string>()
       for (const [i, result] of (json.records ?? []).entries()) {
+        // An error may come without the name of its record.
+        const recordName = result.recordName ?? (operations[i] ?? operations[0]).record.recordName
+        answered.add(recordName)
         if (result.serverErrorCode == null) continue
         // Deleting something that was never there is the end state the caller
         // asked for.
-        const { operationType, record } = operations[i] ?? operations[0]
-        if (result.serverErrorCode === 'NOT_FOUND' && operationType === 'forceDelete') continue
-        failures.push({
-          key: result.recordName ?? record.recordName,
-          error: await this.toError(result.serverErrorCode, result.reason, result.retryAfter),
-        })
+        if (isAbsent(result.serverErrorCode) && !saves) continue
+        failures.push({ key: recordName, error: await this.toError(result, json.sent) })
       }
+      for (const { record: { recordName } } of operations)
+        if (!answered.has(recordName)) failures.push({ key: recordName, error: noAnswer(recordName) })
     }
 
     if (failures.length > 0) throw batchError(failures)
@@ -669,10 +935,12 @@ export class CloudKitRestClient {
   async saveRecord(
     recordName: string,
     value: string,
-    recordType = RECORD_TYPE_DEFAULT
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
   ): Promise<void> {
+    assertValue(recordName, value, 'cloudKit')
     assertRecordSize(value, 'Value')
-    await this.saveFields(recordName, { [VALUE_FIELD]: { value } }, recordType)
+    await this.saveFields(pin, recordName, { [VALUE_FIELD]: { value } }, recordType, true)
   }
 
   /**
@@ -685,26 +953,36 @@ export class CloudKitRestClient {
    * save policy so both platforms resolve concurrent writes identically.
    */
   private async saveFields(
+    pin: CloudKitPin,
     recordName: string,
     fields: Record<string, { value: unknown }>,
-    recordType: string
+    recordType: string,
+    zoned = false
   ): Promise<void> {
-    // `atomic` defaults to true server-side. Setting it explicitly documents the
-    // intent and keeps behaviour stable if that default ever changes.
-    const json = await this.post('/records/modify', {
-      atomic: true,
-      operations: [{ operationType: 'forceUpdate', record: { recordType, recordName, fields } }],
-    })
-    const result = json.records?.[0]
-    if (result?.serverErrorCode == null) return
+    await this.modifyOne(pin, { operationType: 'forceUpdate', record: { recordType, recordName, fields } }, zoned)
+  }
 
+  /** One operation on one record: of the key-value zone, or of the default one, where the assets are. */
+  private async modifyOne(pin: CloudKitPin, operation: ModifyOperation, zoned: boolean): Promise<void> {
+    const operations = [operation]
+    const deletes = operation.operationType === 'forceDelete'
+    // `atomic` defaults to true server-side. Setting it explicitly documents the
+    // intent and keeps behaviour stable if that default ever changes. Only a
+    // zone of the app's own honours it, and one operation is all or nothing by
+    // itself, so there it is off: on, it could only change how a failure is told.
+    const json = zoned
+      ? await this.inZone(pin, '/records/modify', { atomic: false, operations }, !deletes)
+      : await this.post(pin, '/records/modify', { atomic: true, operations })
+    // No zone, so nothing to delete.
+    if (json == null) return
+
+    const result = resultFor(json, operation.record.recordName)
+    if (result.serverErrorCode == null) return
+    // Deleting something that was never there is a success from the caller's
+    // point of view - the desired end state already holds.
+    if (deletes && isAbsent(result.serverErrorCode)) return
     const serverValue = result.serverRecord?.fields?.[VALUE_FIELD]?.value
-    throw await this.toError(
-      result.serverErrorCode,
-      result.reason,
-      result.retryAfter,
-      typeof serverValue === 'string' ? serverValue : null
-    )
+    throw await this.toError(result, json.sent, typeof serverValue === 'string' ? serverValue : null)
   }
 
   /**
@@ -722,7 +1000,8 @@ export class CloudKitRestClient {
     fieldName: string,
     bytes: Uint8Array,
     onProgress?: (bytesTransferred: number, bytesTotal: number) => void,
-    recordType = RECORD_TYPE_DEFAULT
+    recordType = RECORD_TYPE_DEFAULT,
+    pin = this.begin()
   ): Promise<void> {
     if (bytes.length > MAX_ASSET_UPLOAD_BYTES)
       throw new CloudSyncError(
@@ -733,10 +1012,10 @@ export class CloudKitRestClient {
         { provider: 'cloudKit', limitBytes: MAX_ASSET_UPLOAD_BYTES, actualBytes: bytes.length }
       )
 
-    const uploadUrl = await this.requestAssetUploadUrl(recordType, recordName, fieldName)
+    const uploadUrl = await this.requestAssetUploadUrl(pin, recordType, recordName, fieldName)
     const descriptor = await this.putAssetBytes(uploadUrl, bytes, onProgress)
 
-    await this.saveFields(recordName, {
+    await this.saveFields(pin, recordName, {
       [fieldName]: { value: descriptor },
       [`${fieldName}__size`]: { value: bytes.length },
     }, recordType)
@@ -749,6 +1028,8 @@ export class CloudKitRestClient {
    * A fetched record's Asset field carries a `downloadURL` - that is the only
    * step this needs beyond the usual record lookup; there is no separate
    * "request a download token" round trip the way upload has one.
+   *
+   * Rejects when somebody else has signed in by the time the bytes are here.
    */
   async fetchAsset(
     recordName: string,
@@ -756,13 +1037,21 @@ export class CloudKitRestClient {
     onProgress?: (bytesTransferred: number, bytesTotal: number) => void,
     recordType = RECORD_TYPE_DEFAULT
   ): Promise<Uint8Array | null> {
-    const json = await this.post('/records/lookup', { records: [{ recordName }] })
-    const record = lookupResult(json, recordName)
+    const pin = this.begin()
+    const bytes = await this.downloadAsset(pin, recordName, fieldName, onProgress, recordType)
+    await this.assertStillThere(pin)
+    return bytes
+  }
 
-    if (record.serverErrorCode != null) {
-      if (record.serverErrorCode === 'NOT_FOUND') return null
-      throw await this.toError(record.serverErrorCode, record.reason, record.retryAfter)
-    }
+  private async downloadAsset(
+    pin: CloudKitPin,
+    recordName: string,
+    fieldName: string,
+    onProgress: ((bytesTransferred: number, bytesTotal: number) => void) | undefined,
+    recordType: string
+  ): Promise<Uint8Array | null> {
+    const record = await this.lookupOne(pin, recordName, false)
+    if (record == null) return null
     assertRecordType(record, recordType)
 
     const asset = record.fields?.[fieldName]?.value as CloudKitAssetDescriptor | undefined
@@ -778,9 +1067,9 @@ export class CloudKitRestClient {
   }
 
   private async requestAssetUploadUrl(
-    recordType: string, recordName: string, fieldName: string
+    pin: CloudKitPin, recordType: string, recordName: string, fieldName: string
   ): Promise<string> {
-    const json = await this.post('/assets/upload', {
+    const json = await this.post(pin, '/assets/upload', {
       tokens: [{ recordType, recordName, fieldName }],
     })
 
@@ -803,7 +1092,7 @@ export class CloudKitRestClient {
     req: XMLHttpRequest,
     reject: (e: CloudSyncError) => void
   ): { reset: () => void; stop: () => void } {
-    const ms = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const ms = this.limitMs
     let timer: ReturnType<typeof setTimeout> | undefined
     const stop = (): void => clearTimeout(timer)
     const giveUp = (): void => {
@@ -813,7 +1102,7 @@ export class CloudKitRestClient {
     }
     const reset = (): void => {
       stop()
-      timer = setTimeout(giveUp, ms)
+      if (Number.isFinite(ms)) timer = setTimeout(giveUp, ms)
     }
     req.ontimeout = giveUp
     reset()
@@ -839,6 +1128,8 @@ export class CloudKitRestClient {
     return new Promise((resolve, reject) => {
       const req = this.xhr()
       req.open('POST', url)
+      // React Native on Android refuses to send bytes without a type.
+      req.setRequestHeader('Content-Type', 'application/octet-stream')
       const stall = this.watchForStall(req, reject)
 
       req.upload.onprogress = (e) => {
@@ -849,7 +1140,7 @@ export class CloudKitRestClient {
       req.onload = () => {
         stall.stop()
         if (req.status < 200 || req.status >= 300) {
-          this.classifyHttpStatus(req.status).then(reject).catch(reject)
+          reject(assetStatusError(req.status))
           return
         }
 
@@ -910,7 +1201,7 @@ export class CloudKitRestClient {
       req.onload = () => {
         stall.stop()
         if (req.status < 200 || req.status >= 300) {
-          this.classifyHttpStatus(req.status).then(reject).catch(reject)
+          reject(assetStatusError(req.status))
           return
         }
 
@@ -953,52 +1244,64 @@ export class CloudKitRestClient {
     recordChangeTag: string,
     recordType = RECORD_TYPE_DEFAULT
   ): Promise<void> {
+    assertValue(recordName, value, 'cloudKit')
     assertRecordSize(value, 'Value')
 
     // `update` (rather than `forceUpdate`) is the conditional form: with a
     // change tag present, CloudKit rejects the write if the server's tag has
     // moved on.
-    const json = await this.post('/records/modify', {
-      atomic: true,
-      operations: [{
-        operationType: 'update',
-        record: {
-          recordType,
-          recordName,
-          recordChangeTag,
-          fields: { [VALUE_FIELD]: { value } },
-        },
-      }],
-    })
-
-    const result = json.records?.[0]
-    if (result?.serverErrorCode == null) return
-
-    const serverValue = result.serverRecord?.fields?.[VALUE_FIELD]?.value
-    throw await this.toError(
-      result.serverErrorCode,
-      result.reason,
-      result.retryAfter,
-      typeof serverValue === 'string' ? serverValue : null
-    )
+    await this.modifyOne(this.begin(), {
+      operationType: 'update',
+      record: { recordType, recordName, recordChangeTag, fields: { [VALUE_FIELD]: { value } } },
+    }, true)
   }
 
-  async deleteRecord(recordName: string, recordType = RECORD_TYPE_DEFAULT): Promise<void> {
-    const json = await this.post('/records/modify', {
-      atomic: true,
-      operations: [
-        { operationType: 'forceDelete', record: { recordType, recordName } },
-      ],
-    })
-    const result = json.records?.[0]
-    if (result?.serverErrorCode == null) return
-    // Deleting something that was never there is a success from the caller's
-    // point of view - the desired end state already holds.
-    if (result.serverErrorCode === 'NOT_FOUND') return
-    throw await this.toError(result.serverErrorCode, result.reason, result.retryAfter)
+  /** Deletes a record: of the key-value zone, or with `zoned` off of the default one, where the assets are. */
+  async deleteRecord(
+    recordName: string,
+    recordType = RECORD_TYPE_DEFAULT,
+    zoned = true,
+    pin = this.begin()
+  ): Promise<void> {
+    await this.modifyOne(pin, { operationType: 'forceDelete', record: { recordType, recordName } }, zoned)
   }
 
-  async queryRecordNames(recordType = RECORD_TYPE_DEFAULT): Promise<string[]> {
+  /**
+   * The names of every record of a type in the key-value zone.
+   *
+   * By a query, which CloudKit refuses for a record type without a queryable
+   * index on `recordName`. Nobody has that index until they add it in the
+   * CloudKit Console, so a refused query is followed by a walk through the
+   * zone's change feed, which needs none.
+   */
+  async queryRecordNames(recordType = RECORD_TYPE_DEFAULT, pin = this.begin()): Promise<string[]> {
+    if (this.unindexed.has(recordType)) return await this.changedRecordNames(pin, recordType)
+
+    let pages = 0
+    try {
+      return await this.queriedRecordNames(pin, recordType, () => {
+        pages += 1
+      })
+    }
+    catch (refusal) {
+      if (!isRefusedRequest(refusal)) throw refusal
+      let names: string[]
+      try {
+        names = await this.changedRecordNames(pin, recordType)
+      }
+      catch (e) {
+        // A feed that does not answer as documented leaves the index as the
+        // way out, and the query's answer is the one that names it. A failure
+        // that is about the network or the account says so itself.
+        throw isRetryable(e) || requiresUserAction(e) ? e : refusal
+      }
+      // Only a refused first page says there is no index.
+      if (pages === 0) this.unindexed.add(recordType)
+      return names
+    }
+  }
+
+  private async queriedRecordNames(pin: CloudKitPin, recordType: string, onPage: () => void): Promise<string[]> {
     const names: string[] = []
     const seenMarkers = new Set<string>()
     let continuationMarker: string | undefined
@@ -1009,7 +1312,7 @@ export class CloudKitRestClient {
     // it showed up as a migration that quietly copied part of the data and
     // reported success.
     do {
-      const json: CloudKitResponse = await this.queryPage({
+      const json: CloudKitResponse = await this.queryPage(pin, {
         query: { recordType },
         resultsLimit: MAX_BATCH,
         // Names only. Without this every page carries every record's full
@@ -1018,13 +1321,15 @@ export class CloudKitRestClient {
         ...(continuationMarker != null ? { continuationMarker } : {}),
       })
 
+      onPage()
       for (const record of json.records ?? [])
         if (typeof record.recordName === 'string') names.push(record.recordName)
 
       continuationMarker = json.continuationMarker
-      // A server that repeats a marker would loop forever; stop instead.
+      // A server that repeats a marker would loop forever, and stopping here would leave names out.
       if (continuationMarker != null) {
-        if (seenMarkers.has(continuationMarker)) break
+        if (seenMarkers.has(continuationMarker))
+          throw unexpectedAnswer('its query gave the same continuationMarker twice')
         seenMarkers.add(continuationMarker)
       }
     } while (continuationMarker != null)
@@ -1033,13 +1338,76 @@ export class CloudKitRestClient {
   }
 
   /**
+   * The same names, read from the zone's change feed.
+   *
+   * The feed is the zone's history: it also goes through every record that was
+   * removed, so it takes longer than a query in a zone where many were.
+   *
+   * Anything else than the answer CloudKit documents is an error. Going on
+   * without `moreComing` or a new `syncToken` could leave names out, and
+   * `migrate()` would then copy part of the data and report success.
+   */
+  private async changedRecordNames(pin: CloudKitPin, recordType: string): Promise<string[]> {
+    const names = new Set<string>()
+    const seenTokens = new Set<string>()
+    let syncToken: string | undefined
+
+    for (;;) {
+      let json: Answered
+      try {
+        json = await this.post(pin, '/changes/zone', {
+          zones: [{
+            zoneID: KV_ZONE_ID,
+            // Names only, as in the query.
+            desiredKeys: [],
+            desiredRecordTypes: [recordType],
+            ...(syncToken != null ? { syncToken } : {}),
+          }],
+        })
+      }
+      catch (e) {
+        // The first save makes the zone, so until then there is nothing to list.
+        if (isCloudSyncError(e) && isMissingZone(e.serverErrorCode)) return []
+        throw e
+      }
+
+      const zone = json.zones?.[0]
+      if (zone?.serverErrorCode != null) {
+        if (isMissingZone(zone.serverErrorCode)) return []
+        throw await this.toError(zone, json.sent)
+      }
+      // A page on which nothing changed may come without `records`. The other
+      // two are what says whether this was all of it.
+      const { records = [], moreComing, syncToken: next } = zone ?? {}
+      if (!Array.isArray(records) || typeof moreComing !== 'boolean' || typeof next !== 'string' || next === '')
+        throw unexpectedAnswer('its change feed gave an answer without moreComing or syncToken')
+
+      for (const record of records) {
+        if (typeof record.recordName !== 'string') continue
+        // A name belongs to one record of the zone, whatever its type. One
+        // that does not say its type is listed: leaving it out could hide a key.
+        const listed = record.deleted !== true && (record.recordType == null || record.recordType === recordType)
+        if (listed) names.add(record.recordName)
+        else names.delete(record.recordName)
+      }
+
+      if (!moreComing) return [...names]
+      // A server that repeats a token would loop forever, and stopping here would leave names out.
+      if (seenTokens.has(next)) throw unexpectedAnswer('its change feed gave the same syncToken twice')
+      seenTokens.add(next)
+      syncToken = next
+    }
+  }
+
+  /**
    * One page of a query. A record type nobody has saved yet does not exist in
    * the schema, and CloudKit rejects a query for it - which for the caller is
-   * simply an empty store, as it is on the native path.
+   * simply an empty store, as it is on the native path. So is a zone nobody
+   * has saved to yet.
    */
-  private async queryPage(body: Record<string, unknown>): Promise<CloudKitResponse> {
+  private async queryPage(pin: CloudKitPin, body: Record<string, unknown>): Promise<CloudKitResponse> {
     try {
-      return await this.post('/records/query', body)
+      return await this.inZone(pin, '/records/query', body) ?? {}
     }
     catch (e) {
       if (isCloudSyncError(e) && e.serverErrorCode === 'BAD_REQUEST' && UNKNOWN_RECORD_TYPE.test(e.message))
@@ -1061,9 +1429,21 @@ export class CloudKitRestClient {
    * by every other request that gets through.
    */
   async isReachable(): Promise<boolean> {
-    if (!this.config.apiToken || await this.currentToken() == null) return false
+    if (!this.config.apiToken) return false
+    let current: SignIn | null
+    try {
+      current = await this.current()
+    }
+    catch (e) {
+      return await this.isSomebody(e)
+    }
+    if (current == null) return false
 
-    if (this.reachability != null && Date.now() - this.reachability.at < REACHABILITY_TTL_MS)
+    // The session behind this token has ended, and asking again does not bring
+    // it back. A new sign-in comes with another token.
+    if (this.isRefused(current.token)) return false
+
+    if (this.reachability != null && isRecent(this.reachability.at, REACHABILITY_TTL_MS))
       return this.reachability.ok
 
     this.probing ??= this.probe().finally(() => {
@@ -1076,8 +1456,14 @@ export class CloudKitRestClient {
     const session = this.session
     let ok = true
     try {
-      // Null and NOT_FOUND both mean reachable and authenticated.
-      await this.getRecord(AVAILABILITY_PROBE_RECORD)
+      // Who has just signed in is asked in any case, and an answer shows that
+      // they have. It comes first, so that it can be told whose the operations
+      // are that yet another sign-in overtakes.
+      const isNew = this.config.getAccountId == null && !this.callers.has(session)
+      // Null and NOT_FOUND both mean reachable and authenticated. Asked of the
+      // default zone, which every account has.
+      if (!isNew || await this.callerOf(session) == null)
+        await this.lookupOne({ session: Promise.resolve(session) }, AVAILABILITY_PROBE_RECORD, false)
     }
     catch (e) {
       ok = !(isCloudSyncError(e) && SIGNED_OUT_CODES.has(e.code))
@@ -1088,9 +1474,173 @@ export class CloudKitRestClient {
     return ok
   }
 
-  /** Whether the app has a token to offer. No network. */
+  /** Whether the app has a token to offer that CloudKit has not just refused. No network, and never rejects. */
   async hasAuthToken(): Promise<boolean> {
-    return await this.currentToken() != null
+    try {
+      const current = await this.current()
+      return current != null && !this.isRefused(current.token)
+    }
+    catch (e) {
+      return await this.isSomebody(e)
+    }
+  }
+
+  /** {@link hasAuthToken} for the moment an operation began. */
+  async wasSignedIn({ account, session }: CloudKitPin): Promise<boolean> {
+    let mine: number
+    try {
+      mine = await session
+    }
+    catch (e) {
+      return await this.isSomebody(e, account)
+    }
+    if (mine === NOBODY) return false
+    return mine !== this.session || this.token == null || !this.isRefused(this.token)
+  }
+
+  /**
+   * Whether somebody is signed in, or was as an operation began, though the app
+   * could not give a token. One it cannot get for now does not mean nobody,
+   * unless the app says so.
+   */
+  private async isSomebody(failure: unknown, account?: Promise<string | null>): Promise<boolean> {
+    if (!isRetryable(failure)) return false
+    if (this.config.getAccountId == null) return true
+    return await (account ?? this.askApp()).then(id => id != null, () => true)
+  }
+
+  /** Whether CloudKit refused this token within {@link REFUSED_TOKEN_TTL_MS}. */
+  private isRefused(token: string): boolean {
+    return this.refused?.token === token && isRecent(this.refused.at, REFUSED_TOKEN_TTL_MS)
+  }
+
+  /**
+   * Who is signed in, or null when that cannot be told right now: what the app
+   * says where it does (see {@link CloudKitRestConfig.getAccountId}), otherwise
+   * the user record name CloudKit gives for the token.
+   *
+   * That is one small request per sign-in, since a sign-in never changes users.
+   *
+   * With a `pin` it is who was signed in at that moment, see {@link userOf}.
+   */
+  async getAccountId(pin?: CloudKitPin): Promise<string | null> {
+    if (pin != null) return await this.userOf(pin)
+    const { account, session } = this.begin()
+    if (account != null) return await account
+
+    const mine = await session
+    if (mine === NOBODY) return null
+    const id = await this.callerOf(mine).catch(() => null)
+    if (id == null) return null
+
+    // A sign-in made while the request ran shows when the app is asked for its
+    // token again. The answer is then about the user before, and whoever asked
+    // would take it for the one signed in now. A `getAuthToken` that fails says
+    // nothing about a sign-in.
+    return await this.begin().session.catch(() => mine) === mine ? id : null
+  }
+
+  /**
+   * Whose an operation is, also when somebody else is signed in by now. Null
+   * when nobody can say it any more. As long as CloudKit cannot be asked, this
+   * rejects like any request.
+   */
+  private async userOf({ account, session }: CloudKitPin): Promise<string | null> {
+    // The app was asked at that moment, and has said all it will.
+    if (this.config.getAccountId != null) return await account?.catch(() => null) ?? null
+    const mine = await session.catch(() => NOBODY)
+    return mine === NOBODY ? null : await this.callerOf(mine)
+  }
+
+  /** Whether the user of an operation is the one signed in now. Undefined when that cannot be told. */
+  private async isStillThere(pin: CloudKitPin): Promise<boolean | undefined> {
+    try {
+      const [was, is] = await Promise.all([this.userOf(pin), this.userOf(this.begin())])
+      return was == null || is == null ? undefined : was === is
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  /**
+   * For a read that has its answer: rejects when somebody else is signed in by
+   * now, whom it is not for. Nobody, or no telling at the moment, is not
+   * somebody else.
+   */
+  async assertStillThere(pin: CloudKitPin): Promise<void> {
+    const [mine, now] = await Promise.all([pin.session, this.sessionNow()])
+    if (now === NOBODY || now === mine) return
+    const isSame = await this.isStillThere(pin)
+    if (isSame !== true) throw isSame === false ? anotherUser() : anotherSignIn()
+  }
+
+  /** The sign-in of this moment. The app is asked once for all the calls that get their answers together. */
+  private sessionNow(): Promise<number> {
+    if (this.latest == null) {
+      this.latest = this.current().then(current => current?.session ?? NOBODY, () => NOBODY)
+      void Promise.resolve().then(() => {
+        this.latest = null
+      })
+    }
+    return this.latest
+  }
+
+  /** What tells the sign-in of an operation from any other. Rejects when nobody was signed in. */
+  async signInOf({ session }: CloudKitPin): Promise<number> {
+    const mine = await session
+    if (mine === NOBODY) throw nobodySignedIn()
+    return mine
+  }
+
+  private async askApp(): Promise<string | null> {
+    const id: unknown = await callApp(() => this.config.getAccountId!(), this.limitMs, 'cloudKit')
+    return typeof id === 'string' && id !== '' ? id : null
+  }
+
+  /**
+   * The user behind a session, asked once. Null when CloudKit does not say, and
+   * a rejection when it could not be asked.
+   *
+   * Also for one that is over, with the token it had then. A sign-in can end
+   * before CloudKit was reached, with writes queued that are that user's.
+   */
+  private callerOf(session: number): Promise<string | null> {
+    const known = this.callers.get(session)
+    if (known != null) return known
+    if (session !== this.session && !this.ended.has(session)) return Promise.resolve(null)
+
+    const asked = this.askCaller(session)
+    // Ask again next time rather than remembering a failure.
+    const forget = (): void => void this.callers.delete(session)
+    asked.then(id => id ?? forget(), forget)
+    this.callers.set(session, asked)
+    const [oldest] = this.callers.keys()
+    if (this.callers.size > MAX_CALLERS) this.callers.delete(oldest)
+    return asked
+  }
+
+  /**
+   * The user record name behind the token of `session`: `users/caller`, the
+   * request Apple's own client opens every session with.
+   *
+   * A refusal does not sign the user out: a request about records has to find
+   * that out for itself.
+   */
+  private async askCaller(session: number): Promise<string | null> {
+    const answer = await this.inTurn(async () => {
+      // It may end just as its token is asked for, which leaves the last one here.
+      const token = this.ended.get(session) ?? await this.tokenIn(session) ?? this.ended.get(session)
+      return token == null ? null : await this.exchange(token, '/users/caller', null, 'public')
+    })
+    if (answer == null) throw anotherSignIn()
+    const error = failureIn(answer)
+    // It is busy, which is no answer yet.
+    if (error != null && isRetryable(error)) throw error
+    // It has answered, and would say the same again to a token that is over.
+    this.ended.delete(session)
+    const name = error == null ? answer.json?.userRecordName : null
+    return typeof name === 'string' && name !== '' ? name : null
   }
 
   /**
@@ -1105,19 +1655,191 @@ export class CloudKitRestClient {
 }
 
 /**
- * The lookup result for `recordName`.
+ * What an answer says about `recordName`.
  *
  * A result naming a *different* record is never taken as this one's: serving
  * it would hand key B's value back as key A's. Only an entry with no
  * `recordName` at all - the shape of a per-record error - may stand in for the
  * requested one.
  */
-function lookupResult(json: CloudKitResponse, recordName: string): CloudKitRecordResult {
+function resultFor(json: CloudKitResponse, recordName: string): CloudKitRecordResult {
   const records = json.records ?? []
   const record = records.find(r => r.recordName === recordName)
     ?? records.find(r => r.recordName == null)
   if (record == null) throw noAnswer(recordName)
   return record
+}
+
+/** What a failure of the app's `getAuthToken` is passed on as. */
+function noToken(e: unknown): CloudSyncError {
+  if (isCloudSyncError(e)) return normalizeError(e, 'cloudKit')
+  const isOffline = isNetworkFailure(e)
+  return new CloudSyncError(
+    isOffline ? ErrorCode.NETWORK_UNAVAILABLE : ErrorCode.NOT_SIGNED_IN,
+    '[RNCloudSync] The app could not get its CloudKit web auth token. '
+    + (isOffline ? 'The network is missing.' : 'The user may have to sign in with their Apple ID.'),
+    { provider: 'cloudKit', cause: e }
+  )
+}
+
+function nobodySignedIn(): CloudSyncError {
+  return new CloudSyncError(
+    ErrorCode.NOT_SIGNED_IN,
+    '[RNCloudSync] No CloudKit web auth token. The user must sign in with their '
+    + 'Apple ID before the private database can be reached.',
+    { provider: 'cloudKit' }
+  )
+}
+
+/** For an operation that is overtaken by the sign-in of somebody else. */
+function anotherUser(): CloudSyncError {
+  return cancelled('cloudKit', 'Another user signed in to CloudKit while this was under way, so it was given up.')
+}
+
+/** For one that is overtaken by a sign-in that may be the same user's. */
+function anotherSignIn(): CloudSyncError {
+  return new CloudSyncError(
+    ErrorCode.ACCOUNT_UNDETERMINED,
+    '[RNCloudSync] Another sign-in to CloudKit began while this was under way, so it was given up.',
+    { provider: 'cloudKit' }
+  )
+}
+
+/**
+ * Maps a CloudKit `serverErrorCode` onto the package's shared vocabulary.
+ * Codes are from Apple's CloudKit Web Services error reference.
+ */
+function errorOf(
+  { serverErrorCode: code, reason, retryAfter }: CloudKitFailure,
+  serverValue?: string | null
+): CloudSyncError {
+  const message = `[RNCloudSync] CloudKit: ${code ?? 'unknown'}${reason ? ` - ${reason}` : ''}`
+  const base = { provider: 'cloudKit', serverErrorCode: code }
+
+  switch (code) {
+    case 'AUTHENTICATION_REQUIRED':
+    case 'AUTHENTICATION_FAILED':
+      return new CloudSyncError(ErrorCode.AUTH_EXPIRED, message, base)
+    case 'ACCESS_DENIED':
+      // A permission failure, not a dead token: CloudKit sends it when the
+      // authenticated user lacks rights to the record type, zone or database
+      // (security roles set up wrong in the CloudKit Console). Treating it as
+      // expired auth signed the user out, and re-signing in changes nothing.
+      return new CloudSyncError(ErrorCode.CONTAINER_MISCONFIGURED, message, base)
+    case 'QUOTA_EXCEEDED':
+      return new CloudSyncError(ErrorCode.QUOTA_EXCEEDED, message, base)
+    case 'THROTTLED':
+    case 'TRY_AGAIN_LATER':
+    case 'ZONE_BUSY':
+    case 'INTERNAL_ERROR':
+      // All passing trouble on their side. Left unclassified, INTERNAL_ERROR
+      // made the store give up on a write instead of trying it again.
+      return new CloudSyncError(ErrorCode.RATE_LIMITED, message, {
+        ...base,
+        retryAfterMs: typeof retryAfter === 'number' ? clampRetryAfterMs(retryAfter * 1000) : undefined,
+      })
+    case 'CONFLICT':
+      return new CloudSyncError(ErrorCode.CONFLICT, message, { ...base, serverValue })
+    case 'BAD_REQUEST':
+    case 'ZONE_NOT_FOUND':
+      return new CloudSyncError(ErrorCode.CONTAINER_MISCONFIGURED, message, base)
+    default:
+      return new CloudSyncError(ErrorCode.UNKNOWN, message, base)
+  }
+}
+
+/** What went wrong with a request of the CloudKit API as a whole, if anything. */
+function failureIn({ status, ok, json }: Exchange): CloudSyncError | null {
+  // Top-level error dict. This is the branch cryptoc's port could never
+  // reach - 421 responses carry no `records`, so an error nested-lookup misses
+  // it entirely. Check the root BEFORE looking at per-record results.
+  if (json?.serverErrorCode != null) return errorOf(json)
+  if (ok) return null
+
+  // An HTTP status with no parseable CloudKit error body. Those of the asset host
+  // are read by `assetStatusError`: they say nothing about the session.
+  const provider = 'cloudKit'
+  if (status === 401 || status === 421)
+    return new CloudSyncError(
+      ErrorCode.AUTH_EXPIRED,
+      `[RNCloudSync] CloudKit returned HTTP ${status}; the web auth token is no longer valid.`,
+      { provider }
+    )
+  const isPassing = status === 429 || (status >= 500 && status <= 504 && status !== 501)
+  return new CloudSyncError(
+    isPassing ? ErrorCode.RATE_LIMITED : ErrorCode.UNKNOWN,
+    `[RNCloudSync] CloudKit returned HTTP ${status}.`,
+    { provider }
+  )
+}
+
+/**
+ * What a status of the host an asset's bytes go to or come from stands for.
+ *
+ * It is not the CloudKit API and is sent no token: a 401 or 421 from it is
+ * about the single-use URL, so it neither ends the user's session nor asks the
+ * app for a sign-in.
+ */
+function assetStatusError(status: number): CloudSyncError {
+  if (status === 429 || (status >= 500 && status <= 504 && status !== 501))
+    return new CloudSyncError(
+      ErrorCode.RATE_LIMITED,
+      `[RNCloudSync] The CloudKit asset server returned HTTP ${status}.`,
+      { provider: 'cloudKit', serverErrorCode: `HTTP_${status}` }
+    )
+
+  return new CloudSyncError(
+    ErrorCode.UNKNOWN,
+    `[RNCloudSync] The CloudKit asset server returned HTTP ${status}.`,
+    { provider: 'cloudKit', serverErrorCode: `HTTP_${status}` }
+  )
+}
+
+function isMissingZone(code: string | undefined): boolean {
+  return code === 'ZONE_NOT_FOUND' || code === 'USER_DELETED_ZONE'
+}
+
+/** A request CloudKit will not run as it is, such as a query on a record type without the index for it. */
+function isRefusedRequest(e: unknown): boolean {
+  return isCloudSyncError(e) && e.serverErrorCode === 'BAD_REQUEST'
+}
+
+function unexpectedAnswer(what: string): CloudSyncError {
+  return new CloudSyncError(
+    ErrorCode.UNKNOWN,
+    `[RNCloudSync] CloudKit could not be listed: ${what}.`,
+    { provider: 'cloudKit' }
+  )
+}
+
+/** Not there: the record, or the whole zone it would be in. */
+function isAbsent(code: string | undefined): boolean {
+  return code === 'NOT_FOUND' || isMissingZone(code)
+}
+
+/**
+ * What one failure says about the zone. `saves` is false for a read or a
+ * delete, where a record that is not found is an answer like any other.
+ */
+function zoneStateOfCode(code: string | undefined, saves: boolean): ZoneState {
+  if (code == null) return 'there'
+  if (isMissingZone(code)) return 'missing'
+  if (NOT_ABOUT_THE_ZONE.has(code) || (code === 'NOT_FOUND' && !saves)) return 'there'
+  return 'unclear'
+}
+
+/** What the records of a response say about the zone: unclear only when all of them failed that way. */
+function zoneStateOf(results: CloudKitRecordResult[], saves: boolean): ZoneState {
+  const states = results.map(r => zoneStateOfCode(r.serverErrorCode, saves))
+  if (states.includes('missing')) return 'missing'
+  return states.length > 0 && states.every(state => state === 'unclear') ? 'unclear' : 'there'
+}
+
+/** The same for a request that failed as a whole. */
+function zoneStateOfError(e: unknown): ZoneState {
+  if (!isCloudSyncError(e)) return 'there'
+  if (e.serverErrorCode != null) return zoneStateOfCode(e.serverErrorCode, true)
+  return e.code === ErrorCode.UNKNOWN ? 'unclear' : 'there'
 }
 
 /** CloudKit answers for every record asked about, so silence is a fault, not an absence. */
@@ -1129,30 +1851,24 @@ function noAnswer(recordName: string): CloudSyncError {
   )
 }
 
-/** A copy of a failure of `fetch` that is safe to log: some implementations put the URL in it. */
-function withoutSecrets(e: unknown, secrets: string[]): Error {
-  let message = e instanceof Error ? e.message : String(e)
-  for (const secret of secrets)
-    for (const form of [encodeURIComponent(secret), secret])
-      if (form.length > 0) message = message.split(form).join('[redacted]')
-  const copy = new Error(message)
-  if (e instanceof Error) copy.name = e.name
-  return copy
-}
-
 /**
  * Record names are unique across record types, so a lookup by name can return
  * a record of another type - one another provider (or another app sharing the
  * container) wrote. Reading it as this type would serve foreign data under
  * this key, so a mismatch is an error, as it is on the native path.
  */
+function foreignRecord(record: CloudKitRecordResult, recordType: string): CloudSyncError | null {
+  if (record.recordType == null || record.recordType === recordType) return null
+  return new CloudSyncError(
+    ErrorCode.INVALID_KEY,
+    `[RNCloudSync] Record "${record.recordName ?? ''}" is a ${record.recordType}, not a ${recordType}.`,
+    { provider: 'cloudKit' }
+  )
+}
+
 function assertRecordType(record: CloudKitRecordResult, recordType: string): void {
-  if (record.recordType != null && record.recordType !== recordType)
-    throw new CloudSyncError(
-      ErrorCode.INVALID_KEY,
-      `[RNCloudSync] Record "${record.recordName ?? ''}" is a ${record.recordType}, not a ${recordType}.`,
-      { provider: 'cloudKit' }
-    )
+  const foreign = foreignRecord(record, recordType)
+  if (foreign != null) throw foreign
 }
 
 /**

@@ -1,12 +1,13 @@
 import type { CloudKitRestConfig } from './internal/cloudKitRest'
 import { CloudKitRestClient } from './internal/cloudKitRest'
-import type { GoogleDriveConfig, GoogleDriveFileAdapter } from './internal/googleDriveRest'
+import type { GoogleDriveConfig } from './internal/googleDriveRest'
 import { GoogleDriveClient } from './internal/googleDriveRest'
+import type { GoogleDriveByteAdapter, GoogleDriveFileAdapter, LocalFileAdapter } from './internal/localFiles'
 import { CloudSyncError, ErrorCode } from './errors'
 
 let cloudKitClient: CloudKitRestClient | null = null
 let driveClient: GoogleDriveClient | null = null
-let driveFileAdapter: GoogleDriveFileAdapter | null = null
+let driveFileAdapter: LocalFileAdapter | null = null
 
 /**
  * Supplies the credentials the CloudKit REST path needs.
@@ -64,18 +65,19 @@ export function isGoogleDriveConfigured(): boolean {
  *
  * Separate from `configureGoogleDrive` because most apps never touch a file
  * that large and shouldn't need to think about filesystem access to use
- * `googleDrive`/the store facade. Only required for `googleDriveFiles`.
+ * `googleDrive`/the store facade. Only required for `googleDriveFiles`, and for
+ * `cloudKitAssets` on Android and web.
  */
-export function configureGoogleDriveFiles(adapter: GoogleDriveFileAdapter): void {
+export function configureGoogleDriveFiles(adapter: GoogleDriveFileAdapter | GoogleDriveByteAdapter): void {
   driveFileAdapter = adapter
 }
 
-export function getGoogleDriveFileAdapter(): GoogleDriveFileAdapter {
+export function getGoogleDriveFileAdapter(): LocalFileAdapter {
   if (driveFileAdapter == null)
     throw new CloudSyncError(
       ErrorCode.CONTAINER_MISCONFIGURED,
       '[RNCloudSync] This needs a file adapter. Call configureGoogleDriveFiles({ '
-      + 'statSize, readChunk, writeChunk, appendChunk }) before saving or fetching a file - shared '
+      + 'statSize, readBytes, writeBytes, appendBytes }) before saving or fetching a file - shared '
       + 'by googleDriveFiles and by cloudKitAssets on Android/web.',
       { provider: 'googleDrive' }
     )

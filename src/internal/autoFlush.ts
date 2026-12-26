@@ -31,8 +31,10 @@ export interface AutoFlushConfig {
    * 60000. Set 0 to disable.
    *
    * Backoff already governs *whether* an individual entry is retried, so this
-   * only decides how often the queue is looked at; a tick with nothing due is
-   * a synchronous read of a small JSON blob and no network at all.
+   * only decides how often the queue is looked at. A tick with nothing due reads
+   * a small JSON blob, and nothing else unless the app listens to
+   * `onAccountChange` of a store with Google Drive or CloudKit over REST. Those
+   * are asked who is signed in then, as they do not say so by themselves.
    */
   intervalMs?: number
 }

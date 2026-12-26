@@ -1,6 +1,7 @@
 import { CloudSyncError, ErrorCode } from '../errors'
 import type { ProviderName } from '../types'
 import { byteLength } from './bytes'
+import { sha256 } from './sha256'
 
 /**
  * Key validation.
@@ -68,6 +69,11 @@ export function checkKey(key: string, providers: readonly ProviderName[]): KeyRu
   if (typeof key !== 'string' || key.length === 0)
     return { reason: 'a key must be a non-empty string', provider: null }
 
+  // Half of a surrogate pair is no character. It cannot be written as UTF-8, so
+  // every provider would store some other name than the one asked for, or none.
+  if (!isWellFormed(key))
+    return { reason: 'a key must not contain half of a surrogate pair', provider: null }
+
   // Every rule below this line belongs to a specific provider, and is only
   // applied when that provider is actually configured. Rejecting a key for a
   // restriction that cannot apply is not caution, it is a false alarm - and one
@@ -112,6 +118,22 @@ export function checkKey(key: string, providers: readonly ProviderName[]): KeyRu
   return null
 }
 
+/** False for a string with half of a surrogate pair in it, which has no UTF-8 form. */
+export function isWellFormed(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const unit = s.charCodeAt(i)
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      const next = s.charCodeAt(i + 1)
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) return false
+      i += 1
+    }
+    else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return false
+    }
+  }
+  return true
+}
+
 /** Throws {@link ErrorCode.INVALID_KEY} when `key` is unusable. */
 export function assertKey(key: string, providers: readonly ProviderName[]): void {
   const broken = checkKey(key, providers)
@@ -125,6 +147,26 @@ export function assertKey(key: string, providers: readonly ProviderName[]): void
 }
 
 /**
+ * Rejects a value that is not a string. Only plain JavaScript or a cast lets
+ * one through, and what it is most often is `JSON.stringify(undefined)`. Sent
+ * on, it would arrive as a field without a value, which deletes what is stored.
+ */
+export function assertValue(key: string, value: unknown, provider?: ProviderName): asserts value is string {
+  if (typeof value === 'string') return
+  throw new CloudSyncError(
+    ErrorCode.INVALID_KEY,
+    `[RNCloudSync] The value for ${JSON.stringify(key)} must be a string, not ${kindOf(value)}.`
+    + (value == null ? ' To delete it, call removeItem.' : ''),
+    { provider }
+  )
+}
+
+/** What a value is, for a message about one that is not a string. Never the value itself. */
+export function kindOf(value: unknown): string {
+  return value === null ? 'null' : typeof value
+}
+
+/**
  * Rewrites an arbitrary string into a key that passes {@link checkKey}.
  *
  * For callers whose keys come from somewhere they do not control - a file name,
@@ -132,14 +174,17 @@ export function assertKey(key: string, providers: readonly ProviderName[]): void
  *
  * A key that is already legal and fits in `maxBytes` comes back unchanged.
  * Anything else has its illegal characters replaced with `-`, is truncated to
- * leave room, and gets a 64-bit hash of the *original* string appended as
- * `--<14 base36 chars>`. The hash is what keeps distinct inputs distinct:
+ * leave room, and gets a hash of the *original* string appended as
+ * `--<20 base32 chars>`. The hash is what keeps distinct inputs distinct:
  * replacement alone maps `"a b"` and `"a-b"` onto the same key, and truncation
  * alone maps every long key with a shared prefix onto one.
  *
+ * It is 100 bits of SHA-256. Whoever picks the string, a file name in a shared
+ * folder for example, must not be able to find one that comes out as another
+ * key and so read or replace what is stored there.
+ *
  * A legal input that happens to end in that suffix shape is hashed too, so a
- * passed-through key can never equal a rewritten one. The mapping is therefore
- * injective up to a 64-bit hash collision.
+ * passed-through key can never equal a rewritten one.
  *
  * Throws a `RangeError` when `maxBytes` is smaller than the suffix itself
  * ({@link SANITIZED_SUFFIX_BYTES}), since no output could then both fit and
@@ -158,7 +203,7 @@ export function sanitizeKey(raw: string, maxBytes = KV_MAX_KEY_BYTES): string {
     && !HASHED_SUFFIX.test(raw)
   if (legal) return raw
 
-  const suffix = `--${hash64(raw)}`
+  const suffix = `--${hashOf(raw)}`
   // Only ASCII survives the replacement, so characters and bytes agree here.
   const cleaned = raw
     .replace(/[^A-Za-z0-9._-]/g, '-')
@@ -166,21 +211,34 @@ export function sanitizeKey(raw: string, maxBytes = KV_MAX_KEY_BYTES): string {
   return cleaned.slice(0, maxBytes - suffix.length) + suffix
 }
 
-/** `--` plus two zero-padded 7-character base36 halves. */
-export const SANITIZED_SUFFIX_BYTES = 16
+/** Characters of the hash, 5 bits in each. */
+const HASH_LENGTH = 20
 
-const HASHED_SUFFIX = /--[0-9a-z]{14}$/
+/** `--` plus the hash. */
+export const SANITIZED_SUFFIX_BYTES = 2 + HASH_LENGTH
 
-/** Two independently seeded FNV-1a passes. Not cryptographic - only separates inputs. */
-function hash64(s: string): string {
-  return fnv(s, 0x811c9dc5) + fnv(s, 0x050c5d1f)
-}
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567'
+const HASHED_SUFFIX = new RegExp(`--[${BASE32}]{${HASH_LENGTH}}$`)
 
-function fnv(s: string, seed: number): string {
-  let h = seed
-  for (let i = 0; i < s.length; i += 1) {
-    h ^= s.charCodeAt(i)
-    h = Math.imul(h, 0x01000193) >>> 0
+/** The start of the SHA-256 of a string, in base32. */
+function hashOf(s: string): string {
+  // As UTF-16, which every string has, also one with half of a surrogate pair.
+  const units = new DataView(new ArrayBuffer(s.length * 2))
+  for (let i = 0; i < s.length; i += 1) units.setUint16(i * 2, s.charCodeAt(i))
+  const hash = sha256(new Uint8Array(units.buffer))
+
+  let out = ''
+  let bits = 0
+  let held = 0
+  for (const byte of hash) {
+    bits = (bits << 8) | byte
+    held += 8
+    while (held >= 5 && out.length < HASH_LENGTH) {
+      held -= 5
+      out += BASE32[(bits >>> held) & 31]
+    }
+    bits &= (1 << held) - 1
+    if (out.length === HASH_LENGTH) break
   }
-  return h.toString(36).padStart(7, '0')
+  return out
 }

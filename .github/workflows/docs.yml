@@ -17,8 +17,10 @@ on:
   workflow_dispatch:
 
 # Allow one concurrent deployment, without cancelling a run that is mid-deploy.
+# A pull request only builds, so it gets a group of its own: in the group of the
+# deploys, a new build would replace a deploy from main that is waiting its turn.
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
   cancel-in-progress: false
 
 # Read-only by default; only the deploy job is granted Pages and OIDC access.

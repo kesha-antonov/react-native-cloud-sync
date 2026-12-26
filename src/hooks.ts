@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 
 import type { CloudStore } from './store'
-import { normalizeError, type CloudSyncError } from './errors'
+import { isOvertaken, normalizeError, type CloudSyncError } from './errors'
+import { READ_ROUNDS } from './internal/batches'
 import { hasOwn, setOwn } from './internal/records'
+import { createShown, type Shown } from './internal/shown'
+import { assertPresent, onNextUser, presentUser, type StoreUser } from './internal/storeUsers'
 import type {
   AccountChangeEvent,
   AccountStatus,
   CloudProvider,
   OutboxEntry,
+  QuotaInfo,
   RemoteChangeEvent,
 } from './types'
 
@@ -21,8 +25,73 @@ import type {
  * These exist because every app was writing the same three of them, and each
  * one has the same two bugs: a response that arrives after the key changed
  * overwrites the newer one, and a `setState` after unmount. Both are handled
- * here once.
+ * here once. So is what no app thought of: another user signing in.
  */
+
+/**
+ * Who the data on screen belongs to. Another one once another user signs in, or
+ * the component is given another store, and either way the hooks start over:
+ * what was read for one user is not shown to the next. Always on, whatever
+ * `watch` says.
+ */
+function useUser(store: CloudStore): StoreUser {
+  const follow = useCallback((onChange: () => void) => onNextUser(store, onChange), [store])
+  const present = (): StoreUser => presentUser(store)
+  return useSyncExternalStore(follow, present, present)
+}
+
+/**
+ * What the component shows, which starts anew whenever a part of `owner` is
+ * another one. Returns the state to render, and where to change it: also for a
+ * function of an earlier render, when the component has been to another key and
+ * is back.
+ */
+function useShown<S extends object>(first: () => S, owner: unknown[]): [S, () => Shown<S>] {
+  const shown = useMemo(() => createShown(first()), owner)
+  const latest = useRef({ owner, shown })
+  latest.current = { owner, shown }
+  const own = useCallback(() => {
+    const { owner: present, shown: theirs } = latest.current
+    return present.every((part, i) => part === owner[i]) ? theirs : shown
+  }, owner)
+  return [useSyncExternalStore(shown.follow, shown.get, shown.get), own]
+}
+
+/** The format of the app as the last render has it. An inline function does not start the effects again. */
+function useFormat<T>({ parse, serialize }: Pick<UseCloudItemsOptions<T>, 'parse' | 'serialize'>) {
+  const format = {
+    parse: parse ?? JSON.parse as (raw: string) => T,
+    serialize: serialize ?? JSON.stringify as (value: T) => string,
+  }
+  const latest = useRef(format)
+  latest.current = format
+  return latest
+}
+
+/**
+ * Asks once more when somebody has signed in while the answer was on its way.
+ * If it is another user the hook starts over, once the store has found that out.
+ * But it can be the same one, with a new token, and then nobody asks again.
+ */
+async function askAgain<T>(isShown: () => boolean, ask: () => Promise<T>): Promise<T> {
+  try {
+    return await ask()
+  }
+  catch (e) {
+    if (!isShown() || !isOvertaken(normalizeError(e))) throw e
+    return await ask()
+  }
+}
+
+/** Reads again when the user who was there all along can be read again, for example after signing back in. */
+function useReturn(store: CloudStore, watch: boolean, read: () => Promise<void>): void {
+  useEffect(() => {
+    if (!watch) return
+    return store.onAccountChange((e) => {
+      if (e.status === 'available' && !e.identityChanged) void read()
+    })
+  }, [store, watch, read])
+}
 
 export interface UseCloudItemResult<T> {
   value: T | null
@@ -38,7 +107,7 @@ export interface UseCloudItemResult<T> {
 }
 
 export interface UseCloudItemOptions<T> {
-  /** Returned while loading, and when the key does not exist. Default null. */
+  /** Returned until the first read is there. A key that does not exist is null then. Default null. */
   initialValue?: T | null
   /**
    * How the stored string becomes a `T`. Defaults to `JSON.parse`.
@@ -53,6 +122,10 @@ export interface UseCloudItemOptions<T> {
    * This is the whole reason the store exposes `onRemoteChange`: without it a
    * screen shows whatever it read when it mounted, and the second device's edit
    * appears only after a manual pull-to-refresh.
+   *
+   * Also re-reads when the user is reported as signed in again. That another
+   * user has signed in is not for this option to ignore: their data is loaded,
+   * and what was shown before goes, in any case.
    */
   watch?: boolean
 }
@@ -69,98 +142,56 @@ export function useCloudItem<T = unknown>(
   key: string,
   options: UseCloudItemOptions<T> = {}
 ): UseCloudItemResult<T> {
-  const {
-    initialValue = null,
-    parse = JSON.parse as (raw: string) => T,
-    serialize = JSON.stringify as (value: T) => string,
-    watch = true,
-  } = options
+  const { initialValue = null, watch = true } = options
+  const format = useFormat(options)
 
-  const [value, setLocalValue] = useState<T | null>(initialValue)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<CloudSyncError | null>(null)
-
-  // A different key or store: what is on screen belongs to the previous one.
-  // Reset while rendering, not in an effect, so it is never painted under the
-  // new key's name.
-  const [owner, setOwner] = useState({ store, key })
-  if (owner.store !== store || owner.key !== key) {
-    setOwner({ store, key })
-    setLocalValue(initialValue)
-    setLoading(true)
-    setError(null)
-  }
-
-  const mounted = useRef(true)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-
-  /**
-   * Increments on every read. A response whose ticket is stale - because the
-   * key changed, or a refresh overtook it - is dropped instead of being written
-   * into state, which is how these hooks usually end up showing another key's
-   * value.
-   */
-  const ticket = useRef(0)
-
-  // Held in a ref so `read` does not change identity every render and restart
-  // the effect below on each one.
-  const parseRef = useRef(parse)
-  parseRef.current = parse
-  const serializeRef = useRef(serialize)
-  serializeRef.current = serialize
-
-  /** What the component shows now. A write can outlive the key it was made for. */
-  const shown = useRef({ store, key })
-  shown.current = { store, key }
-  const isShown = useCallback(
-    (): boolean => mounted.current && shown.current.store === store && shown.current.key === key,
-    [store, key]
+  const user = useUser(store)
+  const [{ value, loading, error }, own] = useShown<Pick<UseCloudItemResult<T>, 'value' | 'loading' | 'error'>>(
+    () => ({ value: initialValue, loading: true, error: null }),
+    [user, key]
   )
+  const isShown = useCallback((): boolean => !user.isGone() && own().isFollowed(), [user, own])
 
   /**
-   * Writes made through this hook that have not settled yet. Kept per store and
-   * key, since the hook can move on to another key and back while one runs.
+   * Writes made through this hook that have not settled yet. Kept per user and
+   * key, since the hook can move on to another store or key and back while one
+   * runs. The next user does not wait for those of the one before.
    */
-  const writes = useRef(new WeakMap<CloudStore, Map<string, Set<Promise<void>>>>())
+  const writes = useRef(new WeakMap<StoreUser, Map<string, Set<Promise<void>>>>())
   const runningWrites = useCallback((): Set<Promise<void>> => {
-    let ofStore = writes.current.get(store)
-    if (ofStore == null) {
-      ofStore = new Map<string, Set<Promise<void>>>()
-      writes.current.set(store, ofStore)
+    let ofUser = writes.current.get(user)
+    if (ofUser == null) {
+      ofUser = new Map<string, Set<Promise<void>>>()
+      writes.current.set(user, ofUser)
     }
-    let ofKey = ofStore.get(key)
-    if (ofKey == null) ofStore.set(key, ofKey = new Set())
+    let ofKey = ofUser.get(key)
+    if (ofKey == null) ofUser.set(key, ofKey = new Set())
     return ofKey
-  }, [store, key])
+  }, [user, key])
 
   const read = useCallback(async (quiet = false, keepError = false): Promise<void> => {
-    if (!isShown()) return
-    const mine = ticket.current + 1
-    ticket.current = mine
-    if (!quiet) setLoading(true)
-
+    // The next user would answer.
+    if (user.isGone()) return
+    const item = own()
+    // A refresh or a write can overtake this. Its answer is dropped then.
+    const isCurrent = item.begin()
+    if (!quiet) item.set({ loading: true })
     try {
-      const raw = await store.getItem(key)
-      if (!isShown() || ticket.current !== mine) return
-      setLocalValue(raw == null ? null : parseRef.current(raw))
-      if (!keepError) setError(null)
+      const raw = await askAgain(isShown, () => store.getItem(key))
+      if (!isCurrent()) return
+      item.set({ value: raw == null ? null : format.current.parse(raw) })
+      if (!keepError) item.set({ error: null })
     }
     catch (e) {
-      if (!isShown() || ticket.current !== mine) return
       // The value is deliberately left as-is rather than cleared: a failed read
       // is not evidence the key is gone, and blanking the screen on a network
       // blip is worse than showing what was last known alongside the error.
-      setError(normalizeError(e))
+      if (isCurrent()) item.set({ error: normalizeError(e) })
     }
     finally {
-      if (isShown() && ticket.current === mine) setLoading(false)
+      if (isCurrent()) item.set({ loading: false })
     }
-  }, [store, key, isShown])
+  }, [store, key, user, own, isShown, format])
 
   /**
    * Reads again once this hook's own writes have settled. A read that runs
@@ -169,14 +200,19 @@ export function useCloudItem<T = unknown>(
    */
   const reread = useCallback(async (quiet: boolean, keepError = false): Promise<void> => {
     const running = runningWrites()
-    while (isShown() && running.size > 0) await Promise.allSettled([...running])
+    while (running.size > 0) {
+      await Promise.all([...running].map(p => p.catch(() => undefined)))
+      if (!isShown()) return
+    }
     await read(quiet, keepError)
   }, [read, isShown, runningWrites])
 
   const refresh = useCallback((): Promise<void> => reread(false), [reread])
 
+  // On mount, and when a hidden screen (React's `Activity`) is shown again. That
+  // one still has its value, and `loading` is true from the start for a new one.
   useEffect(() => {
-    void reread(false)
+    void reread(true)
   }, [reread])
 
   useEffect(() => {
@@ -190,41 +226,40 @@ export function useCloudItem<T = unknown>(
     })
   }, [store, key, watch, reread])
 
+  useReturn(store, watch, useCallback(() => reread(true), [reread]))
+
   /** Shows the new value at once, then writes it. */
   const write = useCallback(async (next: T | null, send: () => Promise<void>): Promise<void> => {
-    if (isShown()) {
-      // Optimistic: the store queues retryable failures, so the write usually
-      // lands eventually even when this call rejects. Reverting on error would
-      // discard a value the outbox is still going to deliver.
-      setLocalValue(next)
-      // Invalidate any read in flight, so its older answer cannot land on top.
-      // That read's `finally` will no longer clear `loading`, so clear it here:
-      // the local value is now the current one.
-      ticket.current += 1
-      setLoading(false)
-    }
+    assertPresent(user)
+    const item = own()
+    // Optimistic: the store queues retryable failures, so the write usually
+    // lands eventually even when this call rejects. Reverting on error would
+    // discard a value the outbox is still going to deliver.
+    item.set({ value: next, loading: false })
+    // The answer to a read in flight is older, and must not land on top.
+    item.begin()
     const running = runningWrites()
-    const sent = send()
+    const sent = user.write(send)
     running.add(sent)
     try {
       await sent
-      if (isShown()) setError(null)
+      item.set({ error: null })
     }
     catch (e) {
       running.delete(sent)
-      if (isShown()) setError(normalizeError(e))
+      item.set({ error: normalizeError(e) })
       // A refused removal is not queued either: the value is still there.
-      if (next === null) void reread(true, true)
+      if (next === null && isShown()) void reread(true, true)
       throw e
     }
     finally {
       running.delete(sent)
     }
-  }, [isShown, runningWrites, reread])
+  }, [user, own, isShown, runningWrites, reread])
 
   const setValue = useCallback(
-    (next: T): Promise<void> => write(next, async () => await store.setItem(key, serializeRef.current(next))),
-    [store, key, write]
+    (next: T): Promise<void> => write(next, async () => await store.setItem(key, format.current.serialize(next))),
+    [store, key, write, format]
   )
 
   const remove = useCallback(
@@ -259,7 +294,8 @@ export interface UseCloudItemsOptions<T> {
    * Re-fetch a key when another device changes it. Default true.
    *
    * An event naming no keys (an account or quota event) re-fetches every
-   * tracked key, same as `useCloudItem`.
+   * tracked key, same as `useCloudItem`. So does another user signing in, with
+   * this option off as well.
    */
   watch?: boolean
 }
@@ -288,174 +324,124 @@ export function useCloudItems<T = unknown>(
   keys: string[],
   options: UseCloudItemsOptions<T> = {}
 ): UseCloudItemsResult<T> {
-  const {
-    parse = JSON.parse as (raw: string) => T,
-    serialize = JSON.stringify as (value: T) => string,
-    watch = true,
-  } = options
+  const { watch = true } = options
+  const format = useFormat(options)
 
-  const [values, setValuesState] = useState<Record<string, T | null>>({})
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<CloudSyncError | null>(null)
+  const user = useUser(store)
+  const [{ values, loading, error }, own] = useShown<ItemsState<T>>(
+    () => ({ values: {}, loading: true, error: null, hasLoaded: false }),
+    [user]
+  )
+  const isShown = useCallback((): boolean => !user.isGone() && own().isFollowed(), [user, own])
 
-  const mounted = useRef(true)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-
-  const parseRef = useRef(parse)
-  parseRef.current = parse
-  const serializeRef = useRef(serialize)
-  serializeRef.current = serialize
-
-  const storeRef = useRef(store)
-  storeRef.current = store
-  const isShown = useCallback((): boolean => mounted.current && storeRef.current === store, [store])
+  /**
+   * Keys with a write of ours still running, and those of them somebody asked to
+   * fetch meanwhile. Such a fetch would return the value from before the write
+   * and put it back on screen, so it waits for the write. The next user does not
+   * wait for those of the one before.
+   */
+  const writes = useRef(new WeakMap<StoreUser, { running: Map<string, number>; refetch: Set<string> }>())
+  const writesOfUser = useCallback((): { running: Map<string, number>; refetch: Set<string> } => {
+    let ofUser = writes.current.get(user)
+    if (ofUser == null) writes.current.set(user, ofUser = { running: new Map(), refetch: new Set() })
+    return ofUser
+  }, [user])
 
   const keysRef = useRef(keys)
   keysRef.current = keys
   const keysSignature = JSON.stringify(keys)
 
-  // Latest values alongside the state, so effects can read "do we already
-  // have this key" without taking `values` itself as a dependency.
-  const valuesRef = useRef<Record<string, T | null>>(values)
-  const setValues = useCallback(
-    (updater: (prev: Record<string, T | null>) => Record<string, T | null>): void => {
-      setValuesState((prev) => {
-        const next = updater(prev)
-        valuesRef.current = next
-        return next
-      })
-    },
-    []
-  )
-
-  // Per-key ticket, not one shared counter: two fetches for disjoint keys
-  // run concurrently (an initial load still in flight plus a remote event for
-  // a key that just appeared), and a shared ticket would let the second
-  // invalidate the first's unrelated result.
-  const keyTicket = useRef<Map<string, number>>(new Map())
-
-  /**
-   * Keys with a write of ours still running, and those of them somebody asked to
-   * fetch meanwhile. Such a fetch would return the value from before the write
-   * and put it back on screen, so it waits for the write.
-   */
-  const writes = useRef(new WeakMap<CloudStore, { running: Map<string, number>; refetch: Set<string> }>())
-  const writesOfStore = useCallback((): { running: Map<string, number>; refetch: Set<string> } => {
-    let ofStore = writes.current.get(store)
-    if (ofStore == null) writes.current.set(store, ofStore = { running: new Map(), refetch: new Set() })
-    return ofStore
-  }, [store])
-  const bump = (key: string): number => {
-    const next = (keyTicket.current.get(key) ?? 0) + 1
-    keyTicket.current.set(key, next)
-    return next
-  }
-
-  // Another store holds other data, perhaps another user's. None of it stays.
-  const hasLoadedOnce = useRef(false)
-  const loadTicket = useRef(0)
-  const [owner, setOwner] = useState(store)
-  if (owner !== store) {
-    setOwner(store)
-    setValuesState({})
-    setLoading(true)
-    setError(null)
-    valuesRef.current = {}
-    hasLoadedOnce.current = false
-  }
-
   const fetchKeys = useCallback(async (wanted: string[], keepError = false): Promise<void> => {
-    if (!isShown()) return
-    const { running, refetch } = writesOfStore()
+    // The next user would answer.
+    if (user.isGone()) return
+    const items = own()
+    // With nothing to show, there is nothing left that an error could be about.
+    if (wanted.length === 0 && !keepError) items.set({ error: null })
+    const { running, refetch } = writesOfUser()
     const toFetch: string[] = []
     for (const k of wanted)
       if (running.has(k)) refetch.add(k)
       else toFetch.push(k)
     if (toFetch.length === 0) return
-    const mine = new Map(toFetch.map(k => [k, bump(k)]))
+    // By key, not one for all: two fetches of different keys run at the same
+    // time (an initial load still in flight plus a remote event for a key that
+    // just appeared), and neither makes the other's answer out of date.
+    const isCurrent = new Map(toFetch.map(k => [k, items.begin(k)]))
 
     try {
-      const pairs = await store.multiGet(toFetch)
-      if (!isShown()) return
+      const { pairs, failure } = await askAgain(isShown, () => readWhatCanBe(store, toFetch))
       const tracked = new Set(keysRef.current)
-      const parsed: [string, T | null][] = []
-      let parseError: unknown = null
+      const next = { ...items.get().values }
+      let failed: unknown = failure
       for (const [k, raw] of pairs) {
         // A write or a newer fetch already claimed this key - this answer
         // is no longer the current one.
-        if (keyTicket.current.get(k) !== mine.get(k)) continue
+        if (isCurrent.get(k)?.() !== true) continue
         // Left the tracked list while this fetch was in flight. Storing it
         // would also mark it "already fetched", so if it rejoined later it
         // would show this answer instead of being fetched again.
         if (!tracked.has(k)) continue
-        // Parsed here, not in the state updater: that runs while rendering, and
-        // one malformed value from another device would crash the screen.
+        // One malformed value from another device does not keep the others from
+        // the screen.
         try {
-          parsed.push([k, raw == null ? null : parseRef.current(raw)])
+          setOwn(next, k, raw == null ? null : format.current.parse(raw))
         }
         catch (e) {
-          parseError = e
+          failed ??= e
         }
       }
-      if (parsed.length > 0)
-        setValues((prev) => {
-          const next = { ...prev }
-          for (const [k, value] of parsed) setOwn(next, k, value)
-          return next
-        })
-      if (parseError != null) setError(normalizeError(parseError))
-      else if (!keepError) setError(null)
+      items.set({ values: next })
+      if (failed != null) items.set({ error: normalizeError(failed) })
+      else if (!keepError) items.set({ error: null })
     }
     catch (e) {
-      if (!isShown()) return
       // Only surface the failure if at least one of these keys is still
       // uncontested - a fetch overtaken by a write or another fetch failing
       // is not new information.
-      const stillCurrent = toFetch.some(k => keyTicket.current.get(k) === mine.get(k))
-      if (stillCurrent) setError(normalizeError(e))
+      if ([...isCurrent.values()].some(isLatest => isLatest())) items.set({ error: normalizeError(e) })
     }
-  }, [store, setValues, isShown, writesOfStore])
+  }, [store, user, own, isShown, writesOfUser, format])
+
+  /** {@link fetchKeys} with `loading` set. Of several at a time, the last one ends it. */
+  const load = useCallback(async (wanted: string[], keepError = false): Promise<void> => {
+    if (user.isGone()) return
+    const items = own()
+    const isCurrent = items.begin()
+    items.set({ loading: true })
+    await fetchKeys(wanted, keepError)
+    if (isCurrent()) items.set({ loading: false, hasLoaded: true })
+  }, [user, own, fetchKeys])
+
+  // While the screen is hidden (React's `Activity`), nobody hears of changes.
+  const wasHidden = useRef(false)
+  useEffect(() => () => {
+    wasHidden.current = true
+  }, [])
 
   // Fetches keys new to the tracked list and drops values for keys no longer
   // in it. Doubles as the initial load: on mount every key is "missing".
   useEffect(() => {
+    const items = own()
+    const { values, hasLoaded } = items.get()
     const current = keysRef.current
     // Own properties only: `in` also sees Object.prototype, so a key named
     // `constructor` or `toString` was treated as already fetched and never
     // loaded.
-    const missing = current.filter(k => !hasOwn(valuesRef.current, k))
+    const missing = current.filter(k => wasHidden.current || !hasOwn(values, k))
+    wasHidden.current = false
+    // To show a value again that could not be removed is not the success that clears the error.
+    const { refetch } = writesOfUser()
+    const keepError = missing.filter(k => refetch.delete(k)).length > 0
 
     const keep = new Set(current)
-    setValues((prev) => {
-      let changed = false
-      const next: Record<string, T | null> = {}
-      for (const k of Object.keys(prev))
-        if (keep.has(k)) setOwn(next, k, prev[k])
-        else changed = true
+    const kept = Object.entries(values).filter(([k]) => keep.has(k))
+    if (kept.length < Object.keys(values).length) items.set({ values: Object.fromEntries(kept) })
 
-      return changed ? next : prev
-    })
-
-    if (!hasLoadedOnce.current) {
-      // The list can change before the first load is over, and that fetches
-      // everything still missing again. Only the last of them ends the load.
-      const mine = ++loadTicket.current
-      setLoading(true)
-      void fetchKeys(missing).finally(() => {
-        if (!isShown() || loadTicket.current !== mine) return
-        hasLoadedOnce.current = true
-        setLoading(false)
-      })
-    }
-    else if (missing.length > 0) {
-      void fetchKeys(missing)
-    }
-  }, [keysSignature, fetchKeys, setValues, isShown])
+    // The list can change before the first load is over, and that fetches
+    // everything still missing again.
+    if (!hasLoaded) void load(missing, keepError)
+    else if (missing.length > 0 || current.length === 0) void fetchKeys(missing, keepError)
+  }, [keysSignature, own, load, fetchKeys, writesOfUser])
 
   useEffect(() => {
     if (!watch) return
@@ -470,25 +456,32 @@ export function useCloudItems<T = unknown>(
     })
   }, [store, watch, fetchKeys])
 
+  useReturn(store, watch, useCallback(() => fetchKeys(keysRef.current), [fetchKeys]))
+
   /** Shows the new value at once, then writes it. */
   const write = useCallback(async (
     key: string,
     next: T | null,
     send: () => Promise<void>
   ): Promise<void> => {
-    if (isShown()) {
-      bump(key)
-      setValues(prev => ({ ...prev, [key]: next }))
-    }
-    const { running, refetch } = writesOfStore()
+    assertPresent(user)
+    const items = own()
+    items.begin(key)
+    const values = { ...items.get().values }
+    // A removed key that is not in the list is fetched when it gets there: the
+    // removal may be refused, or another device have written it since.
+    if (next !== null || keysRef.current.includes(key)) setOwn(values, key, next)
+    else if (hasOwn(values, key)) delete values[key]
+    items.set({ values })
+    const { running, refetch } = writesOfUser()
     running.set(key, (running.get(key) ?? 0) + 1)
     let failed = false
     try {
-      await send()
-      if (isShown()) setError(null)
+      await user.write(send)
+      items.set({ error: null })
     }
     catch (e) {
-      if (isShown()) setError(normalizeError(e))
+      items.set({ error: normalizeError(e) })
       failed = true
       // A refused removal is not queued either: the value is still there.
       if (next === null) refetch.add(key)
@@ -498,14 +491,15 @@ export function useCloudItems<T = unknown>(
       const left = running.get(key)! - 1
       if (left > 0) running.set(key, left)
       else running.delete(key)
-      if (left === 0 && refetch.delete(key) && keysRef.current.includes(key)) void fetchKeys([key], failed)
+      // One that is not in the list is fetched when it is back there, as after a refused removal.
+      if (left === 0 && isShown() && keysRef.current.includes(key) && refetch.delete(key)) void fetchKeys([key], failed)
     }
-  }, [setValues, fetchKeys, isShown, writesOfStore])
+  }, [user, own, isShown, fetchKeys, writesOfUser])
 
   const setValue = useCallback(
     (key: string, next: T): Promise<void> =>
-      write(key, next, async () => await store.setItem(key, serializeRef.current(next))),
-    [store, write]
+      write(key, next, async () => await store.setItem(key, format.current.serialize(next))),
+    [store, write, format]
   )
 
   const remove = useCallback(
@@ -513,20 +507,50 @@ export function useCloudItems<T = unknown>(
     [store, write]
   )
 
-  const refresh = useCallback(async (): Promise<void> => {
-    setLoading(true)
-    try {
-      await fetchKeys(keysRef.current)
-    }
-    finally {
-      if (isShown()) setLoading(false)
-    }
-  }, [fetchKeys, isShown])
+  const refresh = useCallback((): Promise<void> => load(keysRef.current), [load])
 
   return { values, loading, error, setValue, remove, refresh }
 }
 
-const NO_KEYS: string[] = []
+/** {@link UseCloudItemsResult}, and whether it is past the initial fetch. */
+interface ItemsState<T> extends Pick<UseCloudItemsResult<T>, 'values' | 'loading' | 'error'> {
+  hasLoaded: boolean
+}
+
+/**
+ * `multiGet`, but a key that cannot be read does not keep the others from the
+ * screen: the store says which one it is, and is asked again for the rest.
+ */
+async function readWhatCanBe(
+  store: CloudStore,
+  keys: string[],
+  rounds = READ_ROUNDS
+): Promise<{ pairs: [string, string | null][]; failure?: CloudSyncError }> {
+  try {
+    return { pairs: await store.multiGet(keys) }
+  }
+  catch (e) {
+    const failure = normalizeError(e)
+    const unreadable = new Set(failure.failures?.map(f => f.key))
+    const rest = keys.filter(k => !unreadable.has(k))
+    if (rounds === 1 || rest.length === 0 || rest.length === keys.length || isOvertaken(failure)) throw failure
+    return { ...await readWhatCanBe(store, rest, rounds - 1), failure }
+  }
+}
+
+/** What the last listing has said, and whether there was one at all. */
+interface ListState {
+  keys: string[]
+  isListed: boolean
+  error: CloudSyncError | null
+}
+
+/** A key that this device has added or removed. */
+interface LocalOp {
+  key: string
+  op: 'add' | 'remove'
+  settledAt: number | null
+}
 
 export interface UseCloudCollectionResult<T> extends UseCloudItemsResult<T> {
   /** Keys currently in the collection. */
@@ -556,94 +580,60 @@ export function useCloudCollection<T = unknown>(
 ): UseCloudCollectionResult<T> {
   const { watch = true } = options
 
-  // The store and prefix are part of the state, so keys listed for the previous
-  // ones are never shown - or fetched - under the new ones while a listing runs.
-  const [membership, setMembership] = useState<{ store: CloudStore; prefix: string; keys: string[] }>(
-    { store, prefix, keys: [] }
+  const user = useUser(store)
+  // By prefix as well, so keys listed for the previous one are never shown - or
+  // fetched - under the new one while a listing runs.
+  const [{ keys, isListed, error: listError }, own] = useShown<ListState>(
+    () => ({ keys: [], isListed: false, error: null }),
+    [user, prefix]
   )
-  const keys = membership.store === store && membership.prefix === prefix ? membership.keys : NO_KEYS
-
-  const shown = useRef({ store, prefix })
-  shown.current = { store, prefix }
-
-  /** Ignored for a prefix no longer shown: a write can outlive the one it was made under. */
-  const setKeys = useCallback((update: (prev: string[]) => string[]): void => {
-    if (shown.current.store !== store || shown.current.prefix !== prefix) return
-    setMembership((prev) => {
-      const same = prev.store === store && prev.prefix === prefix
-      const before = same ? prev.keys : NO_KEYS
-      const after = update(before)
-      return same && after === before ? prev : { store, prefix, keys: after }
-    })
-  }, [store, prefix])
-  /** What the last answered listing was for, whether it succeeded or not. */
-  const [listedFor, setListedFor] = useState<{ store: CloudStore; prefix: string } | null>(null)
-  const [listError, setListError] = useState<CloudSyncError | null>(null)
-
-  const mounted = useRef(true)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-
-  const isShown = useCallback(
-    (): boolean => mounted.current && shown.current.store === store && shown.current.prefix === prefix,
-    [store, prefix]
-  )
+  const isShown = useCallback((): boolean => !user.isGone() && own().isFollowed(), [user, own])
 
   /**
    * Local membership changes, in order. A listing that did not start after the
    * write had settled may or may not have seen it, so the change is applied on
    * top: otherwise a key created by `setValue` would vanish from the list when
-   * the listing landed, and a removed one would reappear.
+   * the listing landed, and a removed one would reappear. Those made by one user
+   * say nothing about what the next one has.
    */
-  const localOps = useRef<{ key: string; op: 'add' | 'remove'; settledAt: number | null }[]>([])
+  const localOps = useRef(new WeakMap<StoreUser, LocalOp[]>())
   const clock = useRef(0)
-  const listTicket = useRef(0)
 
-  const recordOp = (key: string, op: 'add' | 'remove'): (() => void) => {
-    const entry = { key, op, settledAt: null as number | null }
-    localOps.current.push(entry)
+  const recordOp = useCallback((key: string, op: LocalOp['op']): (() => void) => {
+    const entry: LocalOp = { key, op, settledAt: null }
+    localOps.current.set(user, [...localOps.current.get(user) ?? [], entry])
     return () => {
       clock.current += 1
       entry.settledAt = clock.current
     }
-  }
+  }, [user])
 
   const listKeys = useCallback(async (): Promise<void> => {
-    if (!isShown()) return
-    const mine = ++listTicket.current
+    // The next user would answer.
+    if (user.isGone()) return
+    const list = own()
+    // Of two listings the one that started last is the fresher one.
+    const isCurrent = list.begin()
     const startedAt = clock.current
     let all: string[]
     try {
-      all = await store.getAllKeys()
+      all = await askAgain(isShown, () => store.getAllKeys())
     }
     catch (e) {
-      if (!isShown() || listTicket.current !== mine) return
-      setListError(normalizeError(e))
-      setListedFor({ store, prefix })
+      if (isCurrent()) list.set({ isListed: true, error: normalizeError(e) })
       return
     }
-    // A newer listing started after this one; its answer is the fresher one.
-    if (!isShown() || listTicket.current !== mine) return
+    if (!isCurrent()) return
 
     // What had settled before this listing started is reflected in what it saw.
-    localOps.current = localOps.current.filter(o => o.settledAt == null || o.settledAt > startedAt)
+    const ops = (localOps.current.get(user) ?? []).filter(o => o.settledAt == null || o.settledAt > startedAt)
+    localOps.current.set(user, ops)
     const listed = new Set(all.filter(k => k.startsWith(prefix)))
-    for (const { key, op } of localOps.current)
+    for (const { key, op } of ops)
       if (op === 'remove') listed.delete(key)
       else if (key.startsWith(prefix)) listed.add(key)
-    setKeys(() => [...listed])
-    setListError(null)
-    setListedFor({ store, prefix })
-  }, [store, prefix, setKeys, isShown])
-
-  // The changes were made in the previous store, so they say nothing about this one.
-  useEffect(() => {
-    localOps.current = []
-  }, [store])
+    list.set({ keys: [...listed], isListed: true, error: null })
+  }, [store, user, prefix, own, isShown])
 
   useEffect(() => {
     void listKeys()
@@ -660,24 +650,32 @@ export function useCloudCollection<T = unknown>(
     })
   }, [store, prefix, watch, listKeys])
 
+  useReturn(store, watch, listKeys)
+
   const items = useCloudItems<T>(store, keys, options)
 
   const { setValue: writeValue, remove: removeValue, refresh: refreshValues } = items
 
   const setValue = useCallback(async (key: string, next: T): Promise<void> => {
+    assertPresent(user)
     const settled = recordOp(key, 'add')
-    if (key.startsWith(prefix)) setKeys(prev => (prev.includes(key) ? prev : [...prev, key]))
+    const list = own()
+    const { keys } = list.get()
+    if (key.startsWith(prefix) && !keys.includes(key)) list.set({ keys: [...keys, key] })
     try {
       await writeValue(key, next)
     }
     finally {
       settled()
     }
-  }, [writeValue, prefix, setKeys])
+  }, [user, recordOp, writeValue, prefix, own])
 
   const remove = useCallback(async (key: string): Promise<void> => {
+    assertPresent(user)
     const settled = recordOp(key, 'remove')
-    setKeys(prev => (prev.includes(key) ? prev.filter(k => k !== key) : prev))
+    const list = own()
+    const { keys } = list.get()
+    if (keys.includes(key)) list.set({ keys: keys.filter(k => k !== key) })
     try {
       await removeValue(key)
       settled()
@@ -685,10 +683,10 @@ export function useCloudCollection<T = unknown>(
     catch (e) {
       // Still there, so it goes back into the list.
       settled()
-      void listKeys()
+      if (isShown()) void listKeys()
       throw e
     }
-  }, [removeValue, setKeys, listKeys])
+  }, [user, recordOp, removeValue, own, isShown, listKeys])
 
   const refresh = useCallback(async (): Promise<void> => {
     // Concurrent, not sequential: a key that only `listKeys` turns up gets
@@ -702,11 +700,10 @@ export function useCloudCollection<T = unknown>(
 
   // The values load in a second step, once the listing has named them. Until
   // that is done too, an empty list means "not known yet", not "nothing there".
-  const settled = listedFor?.store === store && listedFor.prefix === prefix
-    && (error != null || keys.every(k => hasOwn(items.values, k)))
-  const settledFor = useRef<typeof listedFor>(null)
-  if (settled) settledFor.current = listedFor
-  const loading = items.loading || settledFor.current?.store !== store || settledFor.current.prefix !== prefix
+  const isComplete = isListed && (error != null || keys.every(k => hasOwn(items.values, k)))
+  const completed = useRef<typeof own | null>(null)
+  if (isComplete) completed.current = own
+  const loading = items.loading || completed.current !== own
 
   return { ...items, loading, error, setValue, remove, refresh, keys }
 }
@@ -714,10 +711,12 @@ export function useCloudCollection<T = unknown>(
 export interface UseAccountStatusResult {
   status: AccountStatus | null
   /**
-   * True once a *different* identity has signed in since this hook mounted.
+   * True once a *different* identity has signed in since this hook was given
+   * the provider, for as long as the component is mounted.
    *
-   * The signal to drop user-scoped caches. Latched rather than momentary, so a
-   * screen that mounts just after the event still sees it.
+   * A component that is mounted later does not see it. To drop user-scoped
+   * caches, use the hook where it is always mounted, or
+   * `store.onAccountChange`.
    */
   identityChanged: boolean
   error: CloudSyncError | null
@@ -733,49 +732,36 @@ export interface UseAccountStatusResult {
  * ```
  */
 export function useAccountStatus(provider: CloudProvider): UseAccountStatusResult {
-  const [status, setStatus] = useState<AccountStatus | null>(null)
-  const [identityChanged, setIdentityChanged] = useState(false)
-  const [error, setError] = useState<CloudSyncError | null>(null)
-
-  const mounted = useRef(true)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-
-  // Bumped by every refresh and every account event, so a status query that
-  // was in flight when an event arrived cannot overwrite the newer status.
-  const ticket = useRef(0)
+  const [state, own] = useShown<Omit<UseAccountStatusResult, 'refresh'>>(
+    () => ({ status: null, identityChanged: false, error: null }),
+    [provider]
+  )
 
   const refresh = useCallback(async (): Promise<void> => {
-    const mine = ++ticket.current
+    const account = own()
+    const isCurrent = account.begin()
     try {
-      const next = await provider.getAccountStatus()
-      if (!mounted.current || ticket.current !== mine) return
-      setStatus(next)
-      setError(null)
+      const status = await provider.getAccountStatus()
+      if (isCurrent()) account.set({ status, error: null })
     }
     catch (e) {
-      if (mounted.current && ticket.current === mine) setError(normalizeError(e))
+      if (isCurrent()) account.set({ error: normalizeError(e) })
     }
-  }, [provider])
+  }, [provider, own])
 
   useEffect(() => {
     void refresh()
   }, [refresh])
 
-  useEffect(() => {
-    if (provider.onAccountChange == null) return
-    return provider.onAccountChange((e: AccountChangeEvent) => {
-      ticket.current += 1
-      setStatus(e.status)
-      if (e.identityChanged) setIdentityChanged(true)
-    })
-  }, [provider])
+  useEffect(() => provider.onAccountChange?.((e: AccountChangeEvent) => {
+    const account = own()
+    // A status query that is still in flight has the older answer.
+    account.begin()
+    account.set({ status: e.status, error: null })
+    if (e.identityChanged) account.set({ identityChanged: true })
+  }), [provider, own])
 
-  return { status, identityChanged, error, refresh }
+  return { ...state, refresh }
 }
 
 function sameEntries(a: OutboxEntry[], b: OutboxEntry[]): boolean {
@@ -806,14 +792,17 @@ export function usePendingWrites(
   store: CloudStore,
   pollIntervalMs = 2000
 ): UsePendingWritesResult {
-  const [pending, setPending] = useState<OutboxEntry[]>(() => store.pendingWrites())
+  const user = useUser(store)
+  // Another store or user has a queue of its own, from the first render on.
+  const [{ pending }, own] = useShown(() => ({ pending: store.pendingWrites() }), [user])
 
   const sync = useCallback(() => {
+    const queue = own()
     const next = store.pendingWrites()
     // Same list, same state: a new array every tick re-rendered the screen for
     // as long as it was open.
-    setPending(prev => (sameEntries(prev, next) ? prev : next))
-  }, [store])
+    if (!sameEntries(queue.get().pending, next)) queue.set({ pending: next })
+  }, [store, own])
 
   useEffect(() => {
     sync()
@@ -821,6 +810,9 @@ export function usePendingWrites(
     const timer = setInterval(sync, pollIntervalMs)
     return () => clearInterval(timer)
   }, [sync, pollIntervalMs])
+
+  // What names nobody is dropped when somebody signs out, and must not stay on screen.
+  useEffect(() => store.onAccountChange(sync), [store, sync])
 
   const flush = useCallback(async (): Promise<void> => {
     try {
@@ -834,9 +826,11 @@ export function usePendingWrites(
   }, [store, sync])
 
   const discard = useCallback((filter?: (e: OutboxEntry) => boolean): void => {
+    // Somebody else's queue is not what was on screen.
+    if (user.isGone()) return
     store.discardPendingWrites(filter)
     sync()
-  }, [store, sync])
+  }, [store, user, sync])
 
   return { pending, flush, discard }
 }
@@ -861,35 +855,37 @@ export function useRemoteChange(
  * Per-provider storage usage, refreshed on demand.
  *
  * Not polled: `getQuota` is a network round trip per provider, and a number
- * that moves this slowly does not need watching.
+ * that moves this slowly does not need watching. Empty until the first
+ * `refresh()`, and again once another user has signed in.
  */
 export function useQuota(store: CloudStore): {
-  quota: Awaited<ReturnType<CloudStore['getQuota']>>
+  quota: QuotaInfo[]
   loading: boolean
   refresh: () => Promise<void>
 } {
-  type Quota = Awaited<ReturnType<CloudStore['getQuota']>>
-  const [quota, setQuota] = useState<Quota>([])
-  const [loading, setLoading] = useState(false)
-
-  const mounted = useRef(true)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
+  const user = useUser(store)
+  const [{ quota, loading }, own] = useShown<{ quota: QuotaInfo[]; loading: boolean }>(
+    () => ({ quota: [], loading: false }),
+    [user]
+  )
 
   const refresh = useCallback(async (): Promise<void> => {
-    setLoading(true)
+    // Nobody waits for the numbers of a user who has left.
+    if (user.isGone()) return
+    const space = own()
+    const isCurrent = space.begin()
+    space.set({ loading: true })
     try {
-      const next = await store.getQuota()
-      if (mounted.current) setQuota(next)
+      const quota = await store.getQuota()
+      if (isCurrent()) space.set({ quota })
+    }
+    catch (e) {
+      if (!user.isGone()) throw e
     }
     finally {
-      if (mounted.current) setLoading(false)
+      if (isCurrent()) space.set({ loading: false })
     }
-  }, [store])
+  }, [store, user, own])
 
   return useMemo(() => ({ quota, loading, refresh }), [quota, loading, refresh])
 }

@@ -1,297 +1,424 @@
 import { configureCloudKit, __resetConfig } from '../config'
 import { type CloudSyncError, ErrorCode } from '../errors'
-import { CloudKitRestClient, type CloudKitRestConfig } from '../internal/cloudKitRest'
-import { createCloudKitProvider } from '../providers/cloudKit'
+import { isNobodys } from '../internal/accountViews'
+import type { CloudKitRestClient, CloudKitRestConfig } from '../internal/cloudKitRest'
+import { cloudKit, createCloudKitProvider } from '../providers/cloudKit'
 import { createCloudStore } from '../store'
+import { later } from './device'
+import { type CloudKitReply, type CloudKitRequest, each, native, onOwnClock, serveCloudKit, wait } from './fakes'
 
-interface Reply {
-  status?: number
-  json?: unknown
-  text?: string
-  headers?: Record<string, string>
-  fail?: boolean
-  delayMs?: number
+onOwnClock()
+
+/** A session that is over. There are no `records` in it, which is where an error is easily looked for in vain. */
+const ENDED: CloudKitReply = {
+  status: 421,
+  json: { serverErrorCode: 'AUTHENTICATION_REQUIRED', reason: 'request needs authorization', redirectURL: 'https://a' },
 }
 
-const TOKEN_HEADER = 'X-Apple-CloudKit-Web-Auth-Token'
+/** An answer that brings the token for the next request. */
+const replaced = (token: string, reply: CloudKitReply = {}): CloudKitReply =>
+  ({ ...reply, headers: { 'X-Apple-CloudKit-Web-Auth-Token': token } })
+const tokensOf = (requests: CloudKitRequest[]): (string | null)[] => requests.map(({ token }) => token)
+const outcome = (work: Promise<unknown>): Promise<string> => work.then(() => 'done', (e: CloudSyncError) => e.code)
 
-/** What a lookup of records that do not exist answers. */
-function absent(body: Record<string, unknown>): unknown[] {
-  return ((body.records ?? []) as { recordName: string }[])
-    .map(({ recordName }) => ({ recordName, serverErrorCode: 'NOT_FOUND' }))
-}
+afterEach(() => {
+  jest.restoreAllMocks()
+  native.reset()
+  __resetConfig()
+})
 
-const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
-
-function sentToken(url: string): string | null {
-  return new URL(url).searchParams.get('ckWebAuthToken')
-}
-
-function setup(
-  reply: (call: number, body: Record<string, unknown>) => Reply,
-  config: Partial<CloudKitRestConfig> = {}
-) {
-  const calls: { token: string | null; path: string; body: Record<string, unknown>; signal?: AbortSignal | null }[] = []
-  const state = { active: 0, peak: 0 }
-  const fetchImpl = (async (url: string, init: RequestInit) => {
-    const body = JSON.parse(init.body as string) as Record<string, unknown>
-    calls.push({ token: sentToken(url), path: new URL(url).pathname, body, signal: init.signal })
-    const r = reply(calls.length - 1, body)
-    state.active += 1
-    state.peak = Math.max(state.peak, state.active)
-    await wait(r.delayMs ?? 1)
-    state.active -= 1
-    if (r.fail) throw new TypeError('Network request failed')
-    const status = r.status ?? 200
-    return {
-      ok: status < 300,
-      status,
-      headers: new Headers(r.headers),
-      text: () => Promise.resolve(r.text ?? JSON.stringify(r.json ?? { records: absent(body) })),
-    } as unknown as Response
-  }) as unknown as typeof fetch
-
-  const full: CloudKitRestConfig = {
-    containerIdentifier: 'iCloud.test',
-    apiToken: 'api',
-    environment: 'development',
-    getAuthToken: () => 't0',
-    fetchImpl,
-    ...config,
-  }
-  return { client: new CloudKitRestClient(full), config: full, calls, state }
-}
-
-const rotating = (n: number): Reply => ({ headers: { [TOKEN_HEADER]: `t${n + 1}` } })
-
-describe('web auth token rotation', () => {
-  it('sends the token the previous response returned, even if the app still supplies the first', async () => {
-    const { client, calls } = setup(rotating)
-    await client.getRecord('a')
-    await client.getRecord('b')
-    await client.getRecord('c')
-    expect(calls.map(c => c.token)).toEqual(['t0', 't1', 't2'])
-  })
-
-  it('hands every new token to the app', async () => {
-    const saved: string[] = []
-    const { client } = setup(rotating, { onAuthTokenChanged: t => void saved.push(t) })
-    await client.getRecord('a')
-    await client.getRecord('b')
-    expect(saved).toEqual(['t1', 't2'])
-  })
-
-  it('never has two requests share a token', async () => {
-    const { client, calls, state } = setup(rotating)
-    await Promise.all(['a', 'b', 'c', 'd'].map(k => client.getRecord(k)))
-    expect(calls.map(c => c.token)).toEqual(['t0', 't1', 't2', 't3'])
-    expect(state.peak).toBe(1)
-  })
-
-  it('reads the older session header too', async () => {
-    const { client, calls } = setup(() => ({ headers: { 'X-Apple-CloudKit-Session': 'next' } }))
-    await client.getRecord('a')
-    await client.getRecord('b')
-    expect(calls[1].token).toBe('next')
-  })
-
-  it('takes a token from a new sign-in over the one it holds', async () => {
-    let stored = 't0'
-    const { client, calls } = setup(rotating, { getAuthToken: () => stored })
-    await client.getRecord('a')
-    stored = 'fresh'
-    await client.getRecord('b')
-    expect(calls[1].token).toBe('fresh')
-  })
-
-  it('does not hand back a token once the user has signed out', async () => {
-    let stored: string | null = 't0'
-    const saved = jest.fn()
-    const { client } = setup(n => ({ ...rotating(n), delayMs: 20 }), {
-      getAuthToken: () => stored,
-      onAuthTokenChanged: saved,
+describe('the web auth token, which each request uses up', () => {
+  it('is replaced by the one in the answer, for which the next request waits', async () => {
+    let delay = 100
+    const onAuthTokenChanged = jest.fn()
+    const { client, requests } = serveCloudKit((_, nth) => [
+      replaced('t1'),
+      // With an error too, and in the older header.
+      { status: 429, json: { serverErrorCode: 'THROTTLED' }, headers: { 'X-Apple-CloudKit-Session': 't2' } },
+      // It is there before the body, and the body may never be.
+      replaced('t3', { text: () => Promise.reject(new TypeError('connection lost')) }),
+      replaced('t3'),
+    ][nth], {
+      // Out of a keychain, which may take longer for one question than for the next.
+      getAuthToken: () => {
+        if (requests.length > 0) delay -= 5
+        return wait(delay).then(() => 't0')
+      },
+      onAuthTokenChanged,
     })
-    const read = client.getRecord('a')
-    await wait(5)
-    stored = null
-    await read
-
-    expect(saved).not.toHaveBeenCalled()
-    await expect(client.getRecord('b')).rejects.toMatchObject({ code: ErrorCode.NOT_SIGNED_IN })
+    expect(await Promise.all(['a', 'b', 'c', 'd', 'e'].map(key => outcome(client.getRecord(key)))))
+      .toEqual(['done', ErrorCode.RATE_LIMITED, ErrorCode.NETWORK_UNAVAILABLE, 'done', 'done'])
+    expect(tokensOf(requests)).toEqual(['t0', 't1', 't2', 't3', 't3'])
+    expect(onAuthTokenChanged.mock.calls).toEqual([['t1'], ['t2'], ['t3']])
   })
 
-  it('takes the token from an error response as well', async () => {
-    const { client, calls } = setup(n => n === 0
-      ? { ...rotating(n), status: 429, json: { serverErrorCode: 'THROTTLED' } }
-      : rotating(n))
-    await expect(client.getRecord('a')).rejects.toMatchObject({ code: ErrorCode.RATE_LIMITED })
+  it('is not taken back from an app that has not stored the newest one', async () => {
+    let stored = 't0'
+    const { client, requests } = serveCloudKit((_, nth) => replaced(`t${nth + 1}`), { getAuthToken: () => stored })
+    // It may never store any. That holds within a batch, too, which takes three requests.
+    for (let i = 0; i < 57; i += 1) await client.getRecord('a')
+    await client.getRecords(Array.from({ length: 450 }, (_, i) => `k${i}`))
+    stored = 't55'
     await client.getRecord('a')
-    expect(calls[1].token).toBe('t1')
+    expect(tokensOf(requests)).toEqual(Array.from({ length: 61 }, (_, i) => `t${i}`))
+  })
+
+  it('is that of another sign-in as soon as the app has one, also when it goes back to an earlier one', async () => {
+    let stored = ''
+    const { client, requests } = serveCloudKit((_, nth) => replaced(['a1', 'b1', 'a2'][nth]), {
+      getAuthToken: () => stored,
+    })
+    for (const token of ['a0', 'b0', 'a0']) {
+      stored = token
+      await client.getRecord('a')
+    }
+    // The last one is for CloudKit to judge. In its place the second user's would have gone out.
+    expect(tokensOf(requests)).toEqual(['a0', 'b0', 'a0'])
+  })
+
+  it('and the end of its session are of no interest once the user has signed out, or in again', async () => {
+    let stored: string | null = 'a0'
+    const app = { onAuthTokenChanged: jest.fn(), onAuthExpired: jest.fn() }
+    const meanwhile = [
+      () => {
+        stored = null
+        return replaced('a1')
+      },
+      () => {
+        stored = 'c0'
+        return replaced('b1', { status: 421, text: '' })
+      },
+    ]
+    const { client, requests } = serveCloudKit((_, nth) => meanwhile[nth]?.(), { getAuthToken: () => stored, ...app })
+    expect(await outcome(client.getRecord('a'))).toBe('done')
+    expect(await outcome(client.getRecord('a'))).toBe(ErrorCode.NOT_SIGNED_IN)
+    stored = 'b0'
+    expect(await outcome(client.getRecord('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+    expect(await client.isReachable()).toBe(true)
+    expect(tokensOf(requests)).toEqual(['a0', 'b0', 'c0'])
+    for (const told of Object.values(app)) expect(told).not.toHaveBeenCalled()
+  })
+
+  it('fails no request that has gone through, when the app cannot read or store it', async () => {
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+    const onAuthTokenChanged = jest.fn(() => {
+      throw new Error('disk full')
+    })
+    let isLocked = false
+    const { client, requests } = serveCloudKit((_, nth) => {
+      // Whether it is still the same sign-in is asked when the answer is in.
+      isLocked = nth === 0
+      return replaced(`t${nth + 1}`)
+    }, {
+      getAuthToken: () => {
+        if (!isLocked) return 't0'
+        isLocked = false
+        throw new Error('keychain locked')
+      },
+      onAuthTokenChanged,
+    })
+    expect(await outcome(client.getRecord('a'))).toBe('done')
+    expect(isLocked).toBe(false)
+    expect(onAuthTokenChanged.mock.calls).toEqual([['t1']])
+    expect(logged.mock.calls).toEqual([[expect.stringContaining('not saved'), new Error('disk full')]])
+    await client.getRecord('a')
+    expect(tokensOf(requests)).toEqual(['t0', 't1'])
   })
 })
 
-describe('a session under strain', () => {
-  it('lasts as long as the app runs, even if the app never saves a token', async () => {
-    const { client, calls } = setup(rotating)
-    for (let i = 0; i < 60; i += 1) await client.getRecord('a')
-    expect(calls.at(-1)!.token).toBe('t59')
-  })
-
-  it('an answer to the previous session does not end the new one', async () => {
-    let stored = 't0'
-    const onAuthExpired = jest.fn()
-    const { client } = setup(n => (n === 0 ? { status: 421, delayMs: 20 } : {}), {
-      getAuthToken: () => stored, onAuthExpired,
+describe('whether somebody is signed in', () => {
+  it('is asked of CloudKit at most twice a minute, and being offline does not mean nobody', async () => {
+    const state = { isOffline: false }
+    const { config, requests } = serveCloudKit(() => {
+      if (state.isOffline) throw new TypeError('Network request failed')
     })
-    const old = client.getRecord('a')
-    await wait(5)
-    stored = 'fresh'
-    await expect(old).rejects.toMatchObject({ code: ErrorCode.AUTH_EXPIRED })
-    expect(onAuthExpired).not.toHaveBeenCalled()
-    expect(await client.isReachable()).toBe(true)
+    const provider = createCloudKitProvider(config)
+    /** The requests it takes to hear, after so long, that somebody is. */
+    const costAfter = async (ms: number): Promise<number> => {
+      await wait(ms)
+      requests.length = 0
+      expect(await Promise.all([provider.isAvailable(), provider.isAvailable()])).toEqual([true, true])
+      return requests.length
+    }
+    expect(await costAfter(0)).toBe(1)
+    expect(await costAfter(29_999)).toBe(0)
+    expect(await costAfter(1)).toBe(1)
+    // The store would refuse writes instead of keeping them, were it told otherwise.
+    state.isOffline = true
+    expect(await costAfter(30_000)).toBe(1)
+    expect(await costAfter(29_999)).toBe(0)
+
+    // Every answer tells it as well, until the app says that the account may be another one.
+    state.isOffline = false
+    await provider.getItem('a')
+    expect(await costAfter(29_999)).toBe(0)
+    provider.clearCaches!()
+    expect(await costAfter(0)).toBe(1)
+    // With the clock of the device set back nobody knows how long that was ago.
+    expect(await later(-1000, () => costAfter(0))).toBe(1)
   })
 
-  it('keeps the new token when the body never arrives', async () => {
-    const tokens: (string | null)[] = []
-    const { client } = setup(() => ({}), {
-      fetchImpl: ((url: string, init: RequestInit) => {
-        tokens.push(sentToken(url))
-        const body = JSON.parse(init.body as string) as Record<string, unknown>
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          headers: new Headers({ [TOKEN_HEADER]: `t${tokens.length}` }),
-          text: () => tokens.length === 1
-            ? Promise.reject(new TypeError('connection lost'))
-            : Promise.resolve(JSON.stringify({ records: absent(body) })),
-        } as unknown as Response)
-      }) as unknown as typeof fetch,
+  it('is yes when the app cannot get the token for want of a network, unless it says that nobody is', async () => {
+    const offline = new TypeError('Network request failed')
+    const { NETWORK_UNAVAILABLE, NOT_SIGNED_IN } = ErrorCode
+    await each<[failure: Error, says: CloudKitRestConfig['getAccountId'], isThere: boolean, code: string]>({
+      'no network': [offline, undefined, true, NETWORK_UNAVAILABLE],
+      'no network, and somebody there': [offline, () => 'alice', true, NETWORK_UNAVAILABLE],
+      'no network, and nobody there': [offline, () => null, false, NETWORK_UNAVAILABLE],
+      'a locked keychain': [new Error('User interaction is not allowed.'), undefined, false, NOT_SIGNED_IN],
+    }, async ([failure, getAccountId, isThere, code]) => {
+      const getAuthToken = (): never => {
+        throw failure
+      }
+      const provider = createCloudKitProvider(serveCloudKit(undefined, { getAuthToken, getAccountId }).config)
+      expect(await provider.isAvailable()).toBe(isThere)
+      expect(await provider.getAccountStatus()).toBe(isThere ? 'available' : 'noAccount')
+      expect(await outcome(provider.getItem('a'))).toBe(code)
+      const store = createCloudStore({ providers: ['cloudKit'] })
+      store.registerProvider(provider)
+      expect(await outcome(store.setItem('a', 'v'))).toBe(isThere ? 'done' : NOT_SIGNED_IN)
+      expect(store.pendingWrites()).toHaveLength(isThere ? 1 : 0)
     })
-    await expect(client.getRecord('a')).rejects.toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
-    await client.getRecord('a')
-    expect(tokens).toEqual(['t0', 't1'])
   })
 
-  it('a failing getAuthToken does not turn a finished request into a failure', async () => {
-    let asked = 0
-    const { client } = setup(rotating, {
+  it('is about the moment an operation began, whoever has signed in since', async () => {
+    let stored: string | null = null
+    const { config } = serveCloudKit(({ token }) => (token === 'a0' ? ENDED : undefined), {
+      getAuthToken: () => stored,
+    })
+    const provider = createCloudKitProvider(config)
+    const nobody = provider.forCurrentAccount!()
+    expect(await isNobodys(nobody)).toBe(true)
+    stored = 'a0'
+    const alice = provider.forCurrentAccount!()
+    expect(await isNobodys(alice)).toBe(false)
+    // With a token that is refused there is nobody signed in.
+    expect(await outcome(provider.getItem('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+    expect(await isNobodys(alice)).toBe(true)
+    expect(await isNobodys(provider.forCurrentAccount!())).toBe(true)
+    stored = 'b0'
+    expect(await isNobodys(provider.forCurrentAccount!())).toBe(false)
+    expect(await Promise.all([nobody, alice].map(isNobodys))).toEqual([true, false])
+  })
+
+  it('may be over by the time a queued write is sent, which then stays queued', async () => {
+    const state = { isOffline: true, questions: 0 }
+    const { config } = serveCloudKit(() => {
+      if (state.isOffline) throw new TypeError('Network request failed')
+    }, {
+      getAccountId: () => 'alice',
       getAuthToken: () => {
-        asked += 1
-        if (asked === 2) throw new Error('keychain locked')
-        return 't0'
+        state.questions += 1
+        return state.isOffline || state.questions === 1 ? 't0' : Promise.reject(new Error('signed out'))
       },
     })
-    await expect(client.getRecord('a')).resolves.toBeNull()
-  })
-
-  it('an error without a record name is not an absent key', async () => {
-    const { client } = setup(() => ({ json: { records: [{ serverErrorCode: 'THROTTLED' }] } }))
-    await expect(client.getRecords(['a'])).rejects.toMatchObject({ code: ErrorCode.RATE_LIMITED })
-  })
-
-  it('keeps tokens out of the error it reports', async () => {
-    const { client } = setup(() => ({}), {
-      fetchImpl: ((url: string) => Promise.reject(new Error(`failed: ${url}`))) as unknown as typeof fetch,
-      getAuthToken: () => 'secret+token',
-    })
-    const e = await client.getRecord('a').catch((err: unknown) => err as CloudSyncError)
-    expect(String((e as CloudSyncError).cause)).toContain('failed')
-    expect(String((e as CloudSyncError).cause)).not.toContain(encodeURIComponent('secret+token'))
-  })
-})
-
-describe('availability', () => {
-  afterEach(__resetConfig)
-
-  it('offline is not signed out, so the store queues the write', async () => {
-    const { config } = setup(() => ({ fail: true }))
-    const map = new Map<string, string>()
-    const store = createCloudStore({
-      providers: ['cloudKit'],
-      outboxStorage: { getString: k => map.get(k), set: (k, v) => void map.set(k, v) },
-    })
+    const onDropped = jest.fn()
+    const store = createCloudStore({ providers: ['cloudKit'], availabilityTtlMs: 0, onDropped })
     store.registerProvider(createCloudKitProvider(config))
-
-    await store.setItem('k', 'v')
-    expect(store.pendingWrites()).toMatchObject([{ key: 'k', value: 'v' }])
-    await expect(store.getItem('k')).rejects.toMatchObject({ code: ErrorCode.NETWORK_UNAVAILABLE })
+    await store.setItem('a', 'v')
+    Object.assign(state, { isOffline: false, questions: 0 })
+    await store.flushOutbox()
+    expect(state.questions).toBeGreaterThan(1)
+    expect(store.pendingWrites()).toMatchObject([{ key: 'a', attempts: 0, lastErrorCode: ErrorCode.NOT_SIGNED_IN }])
+    expect(onDropped).not.toHaveBeenCalled()
   })
 
-  it('notices a sign-in at once', async () => {
+  it('is over with a refusal in any shape, of which the app is told', async () => {
+    await each<CloudKitReply>({
+      'for the request': ENDED,
+      'by the status alone': { status: 401, text: '' },
+      'for the record': { json: { records: [{ recordName: 'a', serverErrorCode: 'AUTHENTICATION_FAILED' }] } },
+    }, async (refusal) => {
+      const onAuthExpired = jest.fn()
+      const { client, requests } = serveCloudKit(() => refusal, { onAuthExpired })
+      expect(await outcome(client.getRecord('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+      expect(onAuthExpired).toHaveBeenCalledTimes(1)
+      expect(await client.isReachable()).toBe(false)
+      expect(requests).toHaveLength(1)
+    })
+
+    // A prompt that fails is not what the request has failed with.
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+    const failure = new Error('no window to show it in')
+    const { client } = serveCloudKit(() => ENDED, { onAuthExpired: () => Promise.reject(failure) })
+    expect(await outcome(client.getRecord('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+    expect(logged.mock.calls).toEqual([[expect.stringContaining('onAuthExpired'), failure]])
+  })
+
+  it('is over when single records are refused, which the app is told once, or not after a new sign-in', async () => {
+    await each<(client: CloudKitRestClient) => Promise<unknown>>({
+      'read one': client => client.getRecord('a'),
+      'read': client => client.getRecords(['a', 'b', 'c']),
+      'save one': client => client.saveRecord('a', 'v'),
+      'save': client => client.saveRecords([['a', '1'], ['b', '2'], ['c', '3']]),
+      'save if unchanged': client => client.saveRecordIfUnchanged('a', 'v', 'tag'),
+      'remove one': client => client.deleteRecord('a'),
+      'remove': client => client.deleteRecords(['a', 'b', 'c']),
+    }, async (act) => {
+      for (const next of ['t0', 'u0']) {
+        let stored = 't0'
+        const onAuthExpired = jest.fn()
+        const { client } = serveCloudKit(({ token, names }) => {
+          if (token !== 't0') return undefined
+          stored = next
+          const records = names.map(recordName => ({ recordName, serverErrorCode: 'AUTHENTICATION_FAILED' }))
+          return { json: { records } }
+        }, { getAuthToken: () => stored, onAuthExpired })
+        expect(await outcome(act(client))).toBe(ErrorCode.AUTH_EXPIRED)
+        expect(onAuthExpired).toHaveBeenCalledTimes(next === 't0' ? 1 : 0)
+        expect(await client.isReachable()).toBe(next === 'u0')
+      }
+    })
+  })
+
+  it('is told once per token, however much is refused, or a prompt would follow the other', async () => {
+    let stored = 't0'
+    let answer!: () => void
+    const onAuthExpired = jest.fn<Promise<void> | void, []>().mockImplementationOnce(() => new Promise((resolve) => {
+      answer = resolve
+    }))
+    const { client, requests } = serveCloudKit(() => ENDED, { getAuthToken: () => stored, onAuthExpired })
+    const first = outcome(client.getRecord('a'))
+    // The prompt is still open, then answered, then long forgotten.
+    expect(await outcome(client.saveRecord('b', 'v'))).toBe(ErrorCode.AUTH_EXPIRED)
+    answer()
+    expect(await first).toBe(ErrorCode.AUTH_EXPIRED)
+    await wait(7_200_000)
+    expect(await outcome(client.getRecord('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+    expect(requests).toHaveLength(3)
+    expect(onAuthExpired).toHaveBeenCalledTimes(1)
+
+    stored = 'u0'
+    expect(await outcome(client.getRecord('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+    expect(onAuthExpired).toHaveBeenCalledTimes(2)
+  })
+
+  it('stays no for five minutes after a refusal, unless the app has another token', async () => {
     let stored: string | null = null
-    const { client, calls } = setup(() => ({}), { getAuthToken: () => stored })
-    expect(await client.isReachable()).toBe(false)
-    expect(calls).toHaveLength(0)
+    const { config, requests } = serveCloudKit(({ token }) => (token === 't0' ? ENDED : undefined), {
+      getAuthToken: () => stored,
+    })
+    const provider = createCloudKitProvider(config)
+    const seen = async (): Promise<unknown[]> =>
+      [await provider.getAccountStatus(), await provider.isAvailable(), requests.length]
+    expect(await seen()).toEqual(['noAccount', false, 0])
     stored = 't0'
+    expect(await provider.getAccountStatus()).toBe('available')
+    expect(await outcome(provider.getItem('a'))).toBe(ErrorCode.AUTH_EXPIRED)
+    stored = 'u0'
+    expect(await seen()).toEqual(['available', true, 2])
+
+    stored = 't0'
+    await wait(299_999)
+    expect(await seen()).toEqual(['noAccount', false, 2])
+    // Then it is asked, in case that was a mistake. It was not, so the five minutes start again.
+    await wait(1)
+    expect(await provider.isAvailable()).toBe(false)
+    const asked = requests.length
+    expect(asked).toBeGreaterThan(2)
+    await wait(299_999)
+    expect(await seen()).toEqual(['noAccount', false, asked])
+    expect(await later(-300_000, () => provider.getAccountStatus())).toBe('available')
+  })
+
+  it('is yes when onAuthExpired has signed the user in again', async () => {
+    let stored = 'a0'
+    const { client, requests } = serveCloudKit(({ token }) => (token === 'a0' ? ENDED : undefined), {
+      getAuthToken: () => stored,
+      onAuthExpired: () => {
+        stored = 'b0'
+      },
+    })
     expect(await client.isReachable()).toBe(true)
-  })
-
-  it('asks once for a burst of callers, and not at all after a successful request', async () => {
-    const burst = setup(() => ({}))
-    await Promise.all([1, 2, 3].map(() => burst.client.isReachable()))
-    expect(burst.calls).toHaveLength(1)
-
-    const warm = setup(() => ({}))
-    await warm.client.getRecord('a')
-    await warm.client.isReachable()
-    expect(warm.calls).toHaveLength(1)
-  })
-
-  it('reports noAccount without a token', async () => {
-    const { config } = setup(() => ({}), { getAuthToken: () => null })
-    configureCloudKit(config)
-    expect(await createCloudKitProvider(config).getAccountStatus()).toBe('noAccount')
+    // That CloudKit does not say who it is does not end the sign-in. That it takes no request about records does.
+    expect(tokensOf(requests)).toEqual(['a0', 'a0', 'b0'])
   })
 })
 
-describe('requests', () => {
-  it('times out a body that never arrives, and aborts the request', async () => {
-    let signal: AbortSignal | null | undefined
-    const { client } = setup(() => ({}), {
-      timeoutMs: 20,
-      fetchImpl: ((_: string, init: RequestInit) => {
-        signal = init.signal
-        return Promise.resolve({
-          ok: true, status: 200, headers: new Headers(), text: () => new Promise(() => undefined),
-        })
-      }) as unknown as typeof fetch,
+describe('who is signed in', () => {
+  it('is asked of CloudKit once per sign-in, unless the app says', async () => {
+    let stored: string | null = 't0'
+    const { client, requests } = serveCloudKit((_, nth) => replaced(`next${nth}`), {
+      getAuthToken: () => stored,
+      onAuthTokenChanged: (next) => {
+        stored = next
+      },
     })
-    await expect(client.getRecord('a')).rejects.toMatchObject({ code: ErrorCode.TIMEOUT })
-    expect(signal?.aborted).toBe(true)
+    expect(await Promise.all([client.getAccountId(), client.getAccountId()])).toEqual(['_t0', '_t0'])
+    await client.getRecord('a')
+    // The token is another one by now, the sign-in is not.
+    expect(await client.getAccountId()).toBe('_t0')
+    expect(tokensOf(requests)).toEqual(['t0', 'next0'])
+    stored = 'u0'
+    expect(await client.getAccountId()).toBe('_u0')
+    stored = null
+    expect(await client.getAccountId()).toBeNull()
+    expect(requests).toHaveLength(3)
+
+    for (const [said, id] of [['mine', 'mine'], ['', null], [null, null], [undefined, null]] as const) {
+      const app = serveCloudKit(undefined, { getAccountId: () => said as string | null })
+      expect(await app.client.getAccountId()).toBe(id)
+      expect(app.requests).toEqual([])
+    }
   })
 
-  it('does not report a key absent on a garbled response', async () => {
-    const { client } = setup(() => ({ text: '{"records":[{"recordNa' }))
-    await expect(client.getRecord('a')).rejects.toMatchObject({ code: ErrorCode.UNKNOWN })
+  it('is not known when CloudKit does not say, which ends no session and is asked again', async () => {
+    await each<CloudKitReply | null>({
+      'an ended session': ENDED,
+      'trouble on their side': { status: 500, json: { userRecordName: '_x' } },
+      'a refusal': { json: { serverErrorCode: 'ACCESS_DENIED', userRecordName: '_x' } },
+      'no JSON': { text: '<html>' },
+      'nobody': { json: {} },
+      'an empty name': { json: { userRecordName: '' } },
+      'no name at all': { json: { userRecordName: { value: '_x' } } },
+      'no connection': null,
+    }, async (refusal) => {
+      const state = { isWorking: false }
+      const onAuthExpired = jest.fn()
+      const { client, requests } = serveCloudKit(({ path }) => {
+        if (path !== '/users/caller' || state.isWorking) return undefined
+        if (refusal == null) throw new TypeError('Network request failed')
+        return refusal
+      }, { onAuthExpired })
+      await client.getRecord('a')
+      expect(await client.getAccountId()).toBeNull()
+      expect(onAuthExpired).not.toHaveBeenCalled()
+      // As the request about the record has found.
+      expect(await client.isReachable()).toBe(true)
+      expect(requests).toHaveLength(2)
+      state.isWorking = true
+      expect(await client.getAccountId()).toBe('_t0')
+    })
   })
+})
 
-  it.each([
-    { json: { serverErrorCode: 'INTERNAL_ERROR' }, status: 500 },
-    { text: '<html>', status: 502 },
-  ])('treats a server-side failure as retryable: %j', async (reply) => {
-    const { client } = setup(() => reply)
-    await expect(client.saveRecord('a', 'v')).rejects.toMatchObject({ code: ErrorCode.RATE_LIMITED })
-  })
+describe('the shared provider where CloudKit is not native', () => {
+  it('goes through the configured client, and nobody is signed in as long as there is none', async () => {
+    native.setPlatform('android')
+    const seen = async (): Promise<unknown[]> =>
+      [await cloudKit.isAvailable(), await cloudKit.getAccountStatus(), await cloudKit.getAccountId!()]
+    expect(await seen()).toEqual([false, 'noAccount', null])
+    expect(await outcome(cloudKit.getItem('a'))).toBe(ErrorCode.CONTAINER_MISCONFIGURED)
+    expect(cloudKit.forCurrentAccount!()).toBe(cloudKit)
+    cloudKit.clearCaches!()
 
-  it('lists a record type that does not exist yet as empty', async () => {
-    const { client } = setup(() => ({
-      status: 400, json: { serverErrorCode: 'BAD_REQUEST', reason: 'Did not find record type: KVBlob' },
-    }))
-    expect(await client.queryRecordNames()).toEqual([])
-  })
+    const { config, requests } = serveCloudKit()
+    configureCloudKit(config)
+    expect(await seen()).toEqual([true, 'available', '_t0'])
+    expect(await cloudKit.getItem('a')).toBeNull()
+    expect(cloudKit.forCurrentAccount!()).not.toBe(cloudKit)
+    // Nothing reports another sign-in over REST, so the provider does not claim that it will.
+    expect(cloudKit.onAccountChange).toBeUndefined()
+    // The device does, and there the client that is configured has no part in it.
+    for (const os of ['ios', 'macos']) {
+      native.setPlatform(os)
+      expect(cloudKit.forCurrentAccount!()).toBe(cloudKit)
+    }
+    native.setPlatform('android')
 
-  it('splits a batch by size as well as by count', async () => {
-    const { client, calls } = setup(() => ({}))
-    const large = 'x'.repeat(900_000)
-    await client.saveRecords([['a', large], ['b', large], ['c', large]])
-    expect(calls.map(c => (c.body.operations as unknown[]).length)).toEqual([2, 1])
-  })
-
-  it('names the records of a batch that failed', async () => {
-    const { client } = setup(() => ({
-      json: { records: [{ recordName: 'a' }, { recordName: 'b', serverErrorCode: 'THROTTLED' }] },
-    }))
-    const error = await client.saveRecords([['a', '1'], ['b', '2']]).catch((e: unknown) => e as CloudSyncError)
-    expect((error as CloudSyncError).failures?.map(f => f.key)).toEqual(['b'])
+    requests.length = 0
+    cloudKit.clearCaches!()
+    expect(await cloudKit.isAvailable()).toBe(true)
+    expect(requests).toHaveLength(1)
   })
 })

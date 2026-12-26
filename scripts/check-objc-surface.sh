@@ -34,8 +34,9 @@ xcrun swiftc -emit-objc-header \
 # the bridge uses.
 SELECTORS=$(grep -oE '\[CloudSyncImpl\.shared [a-zA-Z]+' "$IOS/RNCloudSync.mm" \
   | awk '{print $2}' | sort -u)
+# None is fine: `grep` then exits with 1, which would end the script.
 PROPERTIES=$(grep -oE 'CloudSyncImpl\.shared\.[a-zA-Z]+' "$IOS/RNCloudSync.mm" \
-  | sed 's/.*\.//' | sort -u)
+  | sed 's/.*\.//' | sort -u || true)
 
 missing=0
 

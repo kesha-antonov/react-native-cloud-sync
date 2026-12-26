@@ -176,6 +176,7 @@ This package is a wrapper. When something behaves unexpectedly, check Apple's or
 | [The store facade](https://kesha-antonov.com/react-native-cloud-sync/store) | Tiering, outbox, migration, fallthrough |
 | [Error handling](https://kesha-antonov.com/react-native-cloud-sync/errors) | The typed contract |
 | [Encryption](https://kesha-antonov.com/react-native-cloud-sync/encryption) | What's encrypted for you, and how to add your own |
+| [Security](https://kesha-antonov.com/react-native-cloud-sync/security) | What is sent where, what stays on the device, what your app has to do |
 | [React hooks](https://kesha-antonov.com/react-native-cloud-sync/hooks) | Binding cloud state to components |
 | [Recipes](https://kesha-antonov.com/react-native-cloud-sync/recipes) | Backup/restore, migration, offline-first |
 | [Testing](https://kesha-antonov.com/react-native-cloud-sync/testing) | Fault injection without a device |
@@ -307,7 +308,7 @@ await googleDrive.setItem('playlist.json', JSON.stringify(tracks))
 ### All of them at once
 
 ```ts
-import { createCloudStore } from 'react-native-cloud-sync'
+import { createCloudStore, resolveByTimestamp } from 'react-native-cloud-sync'
 
 const store = createCloudStore({
   providers: ['icloudKV', 'googleDrive'],       // preference order
@@ -373,7 +374,7 @@ yarn installDevBuild:ios     # or :android
 yarn start:web
 ```
 
-Tabs: **Sync** (shared counter, one-tap mirror mode to iCloud+Drive), **iCloud KV**, **CloudKit**, **Drive**, **Files** (large-file backup/restore via `GoogleDriveFileAdapter`), **Store**, **Faults**.
+Tabs: **Sync** (shared counter, one-tap mirror mode to iCloud+Drive), **iCloud KV**, **CloudKit**, **Drive**, **Files** (large-file backup/restore via a file adapter), **Store**, **Faults**.
 
 <p align="center">
   <img src="assets/screenshots/sync.png" width="18%" alt="Sync demo tab - shared counter with mirror provider selection" />&nbsp;&nbsp;<img src="assets/screenshots/icloud-kv.png" width="18%" alt="iCloud key-value store tab" />&nbsp;&nbsp;<img src="assets/screenshots/cloudkit.png" width="18%" alt="CloudKit tab - record read/write and oversized-write handling" />&nbsp;&nbsp;<img src="assets/screenshots/drive.png" width="18%" alt="Google Drive tab - OAuth token configuration and file operations" />&nbsp;&nbsp;<img src="assets/screenshots/store.png" width="18%" alt="Store facade tab - size tiering across providers" />

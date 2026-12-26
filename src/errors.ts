@@ -51,8 +51,9 @@ export const ErrorCode = {
   PAYLOAD_TOO_LARGE: 'ERR_PAYLOAD_TOO_LARGE',
   /**
    * The key cannot round-trip through the configured providers - illegal
-   * characters, too long, or a reserved prefix. Raised before the request, so
-   * it never reaches the server as a confusing `BAD_REQUEST`.
+   * characters, too long, or a reserved prefix - or an argument is not a
+   * string. Raised before the request, so it never reaches the server as a
+   * confusing `BAD_REQUEST`.
    */
   INVALID_KEY: 'ERR_INVALID_KEY',
   /** The operation ran longer than the configured timeout. */
@@ -97,9 +98,10 @@ export interface CloudSyncErrorInfo {
    */
   serverErrorCode?: string
   /**
-   * Set by a batch write or delete that partly succeeded: the keys that failed,
-   * each with its own error. Every key of the batch not listed here went
-   * through. Absent when the batch failed as a whole.
+   * Set by a batch call that failed for some of its keys: which ones, each with
+   * its own error. Every key of a batch write or delete that is not listed here
+   * went through. A batch read gives no values when it rejects, and can be made
+   * again without the keys listed here. Absent when the batch failed as a whole.
    */
   failures?: BatchFailure[]
   /** The underlying native or network error, when there was one. */
@@ -239,6 +241,20 @@ export function normalizeError(e: unknown, provider?: string): CloudSyncError {
 }
 
 /**
+ * {@link normalizeError} for a provider that the app may have given a name of
+ * its own, such as a second Drive account. What it is built on only knows which
+ * service it talks to, and puts that on its errors.
+ */
+export function errorFrom(e: unknown, provider: string): CloudSyncError {
+  const error = normalizeError(e, provider)
+  if (error.provider === provider) return error
+  const failures = error.failures?.map(f => ({ key: f.key, error: errorFrom(f.error, provider) }))
+  const own = new CloudSyncError(error.code, error.message, { ...error, provider, failures })
+  own.stack = error.stack
+  return own
+}
+
+/**
  * The extra fields a native rejection carries, which live one level down.
  *
  * React Native builds the JS error from `reject(code, message, nsError)` with
@@ -276,6 +292,14 @@ function numeric(v: unknown): number | undefined {
  */
 export function isCancelled(e: unknown): boolean {
   return isCloudSyncError(e) && e.code === ErrorCode.CANCELLED
+}
+
+/**
+ * Whether an operation was given up because somebody has signed in meanwhile:
+ * another user, or one of whom that cannot be told yet.
+ */
+export function isOvertaken(e: unknown): boolean {
+  return isCancelled(e) || (isCloudSyncError(e) && e.code === ErrorCode.ACCOUNT_UNDETERMINED)
 }
 
 /** The rejection an aborted operation produces. */

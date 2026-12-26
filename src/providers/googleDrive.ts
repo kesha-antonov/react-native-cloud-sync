@@ -1,8 +1,9 @@
 import { AppState } from 'react-native'
 
 import { getGoogleDriveClient, isGoogleDriveConfigured } from '../config'
-import { GoogleDriveClient, type GoogleDriveConfig } from '../internal/googleDriveRest'
-import { normalizeError } from '../errors'
+import { type KeyValueMethods, withAccountViews } from '../internal/accountViews'
+import { GoogleDriveClient, type DrivePin, type GoogleDriveConfig } from '../internal/googleDriveRest'
+import { errorFrom } from '../errors'
 import type { AccountStatus, CloudProvider, ProviderName, RemoteChangeEvent } from '../types'
 
 const NAME = 'googleDrive' as const
@@ -15,6 +16,45 @@ const NAME = 'googleDrive' as const
  * is usually empty.
  */
 const DEFAULT_POLL_INTERVAL_MS = 30_000
+
+/** What the provider does with keys. With a `pin`, for the account it was noted under and no other. */
+function keyValue(name: ProviderName, getClient: () => GoogleDriveClient, pin?: DrivePin): KeyValueMethods {
+  /** Errors come out with the provider's name on them. */
+  async function on<T>(call: (client: GoogleDriveClient) => Promise<T>): Promise<T> {
+    try {
+      return await call(getClient())
+    }
+    catch (e) {
+      throw errorFrom(e, name)
+    }
+  }
+
+  return {
+    getItem: key => on(client => client.getItem(key, pin)),
+    getItemWithMeta: key => on(client => client.getItemWithMeta(key, pin)),
+    setItem: (key, value) => on(client => client.setItem(key, value, pin)),
+    removeItem: key => on(client => client.removeItem(key, pin)),
+    getAllKeys: () => on(client => client.getAllKeys(pin)),
+
+    /**
+     * Drive has no batch endpoint for content, so these still transfer one file
+     * per key, a few at a time. What they save is the lookup before each one:
+     * names resolve to file ids together, one listing per 50 keys.
+     */
+    multiGet: keys => on(client => client.getItems(keys, pin)),
+    multiSet: entries => on(client => client.setItems(entries, pin)),
+    multiRemove: keys => on(client => client.removeItems(keys, pin)),
+
+    /**
+     * Values plus `modifiedTime` for many keys. The name lookups - which is
+     * where the timestamps come from - collapse into one listing per 50 keys;
+     * each value is still its own download, since Drive has no batch endpoint
+     * for content. Lets the store resolve a batch read without one fresh
+     * `getItemWithMeta` listing per key.
+     */
+    multiGetWithMeta: keys => on(client => client.getItemsWithMeta(keys, pin)),
+  }
+}
 
 /**
  * Builds a Drive provider over whichever client `getClient` returns.
@@ -31,13 +71,15 @@ function makeDriveProvider(
 ): CloudProvider {
   const provider: CloudProvider = {
     name,
+    requestPerKey: true,
 
     isAvailable: async () => {
       if (!isConfigured()) return false
       try {
-        // Only checks that a token can be obtained. Deliberately does not list
-        // files - `isAvailable` is safe to call on a render path, and a full
-        // listing is a paginated network round trip.
+        // Only asks the app for a token, and counts one that cannot be renewed
+        // offline as there. Deliberately does not list files - `isAvailable` is
+        // safe to call on a render path, and a full listing is a paginated
+        // network round trip.
         return await getClient().hasToken()
       }
       catch {
@@ -50,98 +92,7 @@ function makeDriveProvider(
 
     getAccountId: async () => isConfigured() ? await getClient().getAccountId() : null,
 
-    getItem: async (key: string) => {
-      try {
-        return await getClient().getItem(key)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    getItemWithMeta: async (key: string) => {
-      try {
-        return await getClient().getItemWithMeta(key)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    /**
-     * Drive has no batch endpoint for content, so these still transfer one file
-     * per key, a few at a time. What they save is the lookup before each one:
-     * names resolve to file ids together, one listing per 50 keys.
-     */
-    multiGet: async (keys: string[]) => {
-      try {
-        return await getClient().getItems(keys)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    multiSet: async (entries: [string, string][]) => {
-      try {
-        await getClient().setItems(entries)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    multiRemove: async (keys: string[]) => {
-      try {
-        await getClient().removeItems(keys)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    /**
-     * Values plus `modifiedTime` for many keys. The name lookups - which is
-     * where the timestamps come from - collapse into one listing per 50 keys;
-     * each value is still its own download, since Drive has no batch endpoint
-     * for content. Lets the store resolve a batch read without one fresh
-     * `getItemWithMeta` listing per key.
-     */
-    multiGetWithMeta: async (keys: string[]) => {
-      try {
-        return await getClient().getItemsWithMeta(keys)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    setItem: async (key: string, value: string) => {
-      try {
-        await getClient().setItem(key, value)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    removeItem: async (key: string) => {
-      try {
-        await getClient().removeItem(key)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    getAllKeys: async () => {
-      try {
-        return await getClient().getAllKeys()
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
+    ...keyValue(name, getClient),
 
     /**
      * Storage usage for the Google account.
@@ -155,7 +106,7 @@ function makeDriveProvider(
         return { ...(await getClient().getQuota()), provider: name }
       }
       catch (e) {
-        throw normalizeError(e, name)
+        throw errorFrom(e, name)
       }
     },
 
@@ -198,8 +149,9 @@ function makeDriveProvider(
   const changeListeners = new Set<(e: RemoteChangeEvent) => void>()
   let timer: ReturnType<typeof setInterval> | null = null
   let cursor: string | null = null
-  /** The client the cursor came from. Another one may be another account's. */
+  /** The client the cursor came from, and the account where it could tell. A cursor is good for one user. */
   let cursorClient: GoogleDriveClient | null = null
+  let cursorAccount: string | null = null
   let polling = false
   /**
    * Bumped on every stop, so a poll that was already in flight when watching
@@ -229,7 +181,20 @@ function makeDriveProvider(
     if (timer != null) clearInterval(timer)
     timer = null
     cursor = null
+    cursorAccount = null
     generation += 1
+  }
+
+  function tell(event: RemoteChangeEvent): void {
+    for (const l of [...changeListeners])
+      try {
+        l(event)
+      }
+      catch (e) {
+        // The cursor has moved on, so the listeners after this one would
+        // never hear about these changes again.
+        console.error('[RNCloudSync] An onRemoteChange listener threw.', e)
+      }
   }
 
   async function poll(): Promise<void> {
@@ -246,32 +211,48 @@ function makeDriveProvider(
       const client = getClient()
       if (client !== cursorClient) {
         cursor = null
+        cursorAccount = null
         cursorClient = client
       }
+      // Signed out, or with a token Drive has refused: every tick would fail
+      // the same way. The cursor stays for when there is a token again.
+      if (!(await client.hasToken())) return
+
+      // All of this poll is about one account, also when the app switches meanwhile.
+      const pin = client.begin()
+      const whose = client.getAccountId(pin).catch(() => null)
       if (cursor == null) {
         // First tick only establishes the starting cursor. Reporting everything
         // that ever happened as "just changed" would make every subscriber
         // re-read the whole store on launch.
-        const start = await client.getStartPageToken()
-        if (started === generation) cursor = start
+        const [start, account] = await Promise.all([client.getStartPageToken(pin), whose])
+        if (started !== generation) return
+        cursor = start
+        cursorAccount = account
         return
       }
 
-      const { names, nextToken } = await client.pollChanges(cursor)
+      const account = await whose
+      if (started !== generation) return
+      if (cursorAccount != null && account !== cursorAccount) {
+        // Not known this time, so the cursor may be somebody else's. Next time.
+        if (account == null) return
+        // Drive tells nobody that another user has signed in. Taking the last
+        // one's cursor further would pass over what changed for this one, and
+        // everything on the screen is still the last one's.
+        const start = await client.getStartPageToken(pin)
+        if (started !== generation) return
+        cursor = start
+        cursorAccount = account
+        tell({ keys: [], reason: 'accountChange', provider: name })
+        return
+      }
+
+      const { names, nextToken } = await client.pollChanges(cursor, pin)
       if (started !== generation) return
       cursor = nextToken
-      if (names.length === 0) return
-
-      const event: RemoteChangeEvent = { keys: names, reason: 'serverChange', provider: name }
-      for (const l of [...changeListeners])
-        try {
-          l(event)
-        }
-        catch (e) {
-          // The cursor has moved on, so the listeners after this one would
-          // never hear about these changes again.
-          console.error('[RNCloudSync] An onRemoteChange listener threw.', e)
-        }
+      cursorAccount = account
+      if (names.length > 0) tell({ keys: names, reason: 'serverChange', provider: name })
     }
     catch {
       // A failed poll is not the app's problem: the next tick tries again, and
@@ -285,7 +266,17 @@ function makeDriveProvider(
     }
   }
 
-  return provider
+  return withAccountViews(provider, () => {
+    if (!isConfigured()) return null
+    // One client and one account from here on, also when the app configures another.
+    const client = getClient()
+    const pin = client.begin()
+    return {
+      methods: { ...keyValue(name, () => client, pin), getAccountId: () => client.getAccountId(pin) },
+      signIn: () => client.signInOf(pin),
+      isSignedIn: () => client.hasToken(pin),
+    }
+  })
 }
 
 /**

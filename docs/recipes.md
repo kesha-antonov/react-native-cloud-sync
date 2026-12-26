@@ -202,7 +202,7 @@ try {
 }
 ```
 
-The signal is checked between chunks, so it takes effect mid-transfer.
+It takes effect at once, also in the middle of a chunk. During the last one of an upload it can come too late: Drive has the file then.
 
 CloudKit transfers are cancelled by record and field, which is how that API identifies them:
 
@@ -307,7 +307,7 @@ const pairs = await store.multiGet(['profile', 'settings', 'library'])
 await store.multiSet(dirtyEntries)
 ```
 
-On CloudKit this is one round trip instead of N, and one rate-limit hit instead of N. Looping per key is how a "sync everything on launch" screen ends up with `ERR_RATE_LIMITED` for users with a lot of data.
+On CloudKit this is one round trip instead of N, and one rate-limit hit instead of N. A loop that awaits one key after another is how a "sync everything on launch" screen ends up slow, and with `ERR_RATE_LIMITED` for users with a lot of data.
 
 ## Drain the queue without wiring it yourself
 
@@ -365,10 +365,9 @@ Wire this even if you think you do not sync identity. Without it, an app that st
 const { copied } = await store.migrate({ from: 'icloudKV', to: 'googleDrive' })
 
 // Verify before removing anything.
-for (const key of copied) {
-  const there = await googleDrive.getItem(key)
-  if (there == null) throw new Error(`migration incomplete: ${key}`)
-}
+const drive = createCloudStore({ providers: ['googleDrive'] })
+for (const [key, value] of await drive.multiGet(copied))
+  if (value == null) throw new Error(`migration incomplete: ${key}`)
 ```
 
 `migrate` copies and leaves the source intact, so a partial failure cannot lose data.
@@ -528,27 +527,28 @@ export async function turnOff (previous: Choice, alsoDelete: boolean) {
  * asked you to delete their data, delete it.
  */
 async function deleteEverything (name: ProviderName) {
-  const provider = ALL.find(p => p.name === name)
-  if (provider == null) return
+  // Nothing that is still queued may arrive afterwards.
+  store.discardPendingWrites()
 
-  const keys = await provider.getAllKeys()
-  const failed: string[] = []
+  // No outbox: a key that can't be deleted now has to be an error, not wait in
+  // the queue of a store that is about to go. `clear` rejects with such keys in
+  // `failures`, and also when the keys could not be listed.
+  await createCloudStore({ providers: [name], outbox: false }).clear()
 
-  for (const key of keys)
-    try {
-      await provider.removeItem(key)
-    }
-    catch {
-      failed.push(key)
-    }
-
-  // Report honestly rather than claiming success.
-  if (failed.length > 0)
-    throw new Error(`Could not delete ${failed.length} of ${keys.length} items`)
+  // A file saved with cloudKitBackup or cloudKitAssets is not one of those keys.
+  if (name === 'cloudKit') await cloudKitBackup.remove()
 }
 ```
 
-When the provider needs a session, **delete first, then disconnect.** After disconnecting, deletes are silent no-ops and the user is told their data is gone when it is not.
+When the provider needs a session, **delete first, then disconnect.** Once nobody is signed in there is nothing to delete with, and `clear` rejects with `ERR_NOT_SIGNED_IN`.
+
+CloudKit deletes key by key, at about 40 ms each. For thousands of keys on Apple platforms, remove the whole [record zone](providers/cloudkit.md#where-the-records-are) first. That takes about a second, however many there are:
+
+```ts
+await cloudKitZones.remove('RNCloudSync')   // the records of cloudKit and of cloudKitEncrypted
+```
+
+Do that only when nothing is being saved, on another device either: a write that arrives while the zone is removed is lost with it. The next save makes the zone again.
 
 ### Leftover data after a switch
 

@@ -1,7 +1,7 @@
 import { getGoogleDriveClient, getGoogleDriveFileAdapter } from '../config'
-import { normalizeError } from '../errors'
-import { base64ToBytes, bytesToBase64 } from '../internal/base64'
+import { errorFrom } from '../errors'
 import type { DriveChunkSink, DriveChunkSource } from '../internal/googleDriveRest'
+import { readFile, sizeOfFile, writeFile } from '../internal/localFiles'
 import type { AbortLike } from '../internal/timeout'
 
 const NAME = 'googleDrive' as const
@@ -19,10 +19,10 @@ export interface DriveFileSaveOptions {
   /**
    * Cancels the transfer, rejecting with `ERR_CANCELLED`.
    *
-   * Checked between chunks, so a cancel takes effect during the transfer rather
-   * than only once the whole file has moved - which is the entire point when
-   * the file is several hundred megabytes. Bytes already accepted stay in the
-   * resumable session; a later `save` of the same name starts a fresh one.
+   * At once, with the request that is on its way: a chunk of several megabytes
+   * can take a minute. Bytes already accepted stay in the resumable session; a
+   * later `save` of the same name starts a fresh one. A cancel during the last
+   * chunk can come too late for Drive, which has stored the file then.
    *
    * Typed structurally rather than as the DOM `AbortSignal`, so any polyfill
    * works and consumers do not need `lib.dom` in their tsconfig.
@@ -33,7 +33,7 @@ export interface DriveFileSaveOptions {
 export interface DriveFileFetchOptions {
   /** Called repeatedly while the download is in flight. */
   onProgress?: (e: DriveFileProgressEvent) => void
-  /** Cancels the transfer, rejecting with `ERR_CANCELLED`. Checked between chunks. */
+  /** Cancels the transfer at once, rejecting with `ERR_CANCELLED`. */
   signal?: AbortLike
 }
 
@@ -44,7 +44,7 @@ export interface DriveFileFetchOptions {
  *
  * Uploads use Drive's resumable protocol, reading the source in fixed chunks;
  * downloads write in the same fixed chunks. Neither ever holds more than one
- * chunk (8 MiB by default) in memory. Both go through a `GoogleDriveFileAdapter`
+ * chunk (8 MiB by default) in memory. Both go through a file adapter
  * (`configureGoogleDriveFiles`) for the actual disk I/O - this package has no
  * filesystem dependency of its own, so the host app supplies one using
  * whichever fs library it already has. See the CloudKit/Google Drive guides
@@ -58,26 +58,25 @@ export const googleDriveFiles = {
     const adapter = getGoogleDriveFileAdapter()
 
     try {
-      const size = await adapter.statSize(options.fileUri)
-      const source: DriveChunkSource = {
-        size,
-        read: async (start, length) =>
-          base64ToBytes(await adapter.readChunk(options.fileUri, start, length)),
-      }
+      const open = async (): Promise<DriveChunkSource> => ({
+        size: await sizeOfFile(adapter, options.fileUri),
+        read: (start, length) => readFile(adapter, options.fileUri, start, length),
+      })
 
       await getGoogleDriveClient().uploadFile(
-        options.name, source, forward(options.onProgress), options.signal
+        options.name, open, forward(options.onProgress), options.signal
       )
     }
     catch (e) {
-      throw normalizeError(e, NAME)
+      throw errorFrom(e, NAME)
     }
   },
 
   /**
    * Downloads `name` into `destinationUri`, resolving `destinationUri` back
-   * once complete, or `null` when no such file exists - `destinationUri` is
-   * never touched in that case.
+   * once complete, or `null` when no such file exists. `destinationUri` is not
+   * touched then, unless another device deletes the file during the download:
+   * what has arrived by that time stays there, as after any failure.
    */
   fetch: async (
     options: { name: string; destinationUri: string } & DriveFileFetchOptions
@@ -85,11 +84,7 @@ export const googleDriveFiles = {
     const adapter = getGoogleDriveFileAdapter()
 
     const sink: DriveChunkSink = {
-      write: async (bytes, isFirstChunk) => {
-        const base64 = bytesToBase64(bytes)
-        if (isFirstChunk) await adapter.writeChunk(options.destinationUri, base64)
-        else await adapter.appendChunk(options.destinationUri, base64)
-      },
+      write: (piece, isFirst) => writeFile(adapter, options.destinationUri, piece, isFirst),
     }
 
     try {
@@ -99,7 +94,7 @@ export const googleDriveFiles = {
       return found ? options.destinationUri : null
     }
     catch (e) {
-      throw normalizeError(e, NAME)
+      throw errorFrom(e, NAME)
     }
   },
 }

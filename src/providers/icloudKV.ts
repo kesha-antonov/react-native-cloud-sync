@@ -1,8 +1,11 @@
 import { Platform } from 'react-native'
 
 import {
+  getICloudIdentity,
   getNativeModule,
+  orNull,
   requireNativeModule,
+  subscribeAccountEvents,
   subscribeNativeEvent,
 } from '../internal/nativeModule'
 import { normalizeError, unsupportedPlatform } from '../errors'
@@ -13,10 +16,7 @@ import type {
   RemoteChangeEvent,
   Unsubscribe,
 } from '../types'
-import type {
-  AccountChangeNativeEvent,
-  RemoteChangeNativeEvent,
-} from '../specs/NativeRNCloudSync'
+import type { RemoteChangeNativeEvent } from '../specs/NativeRNCloudSync'
 import { toAccountStatus, toChangeReason } from '../internal/enums'
 import { throwIfFailed } from '../internal/nativeBatch'
 import { hasOwn } from '../internal/records'
@@ -92,10 +92,25 @@ export const icloudKV: CloudProvider = {
     }
   },
 
+  /**
+   * Which iCloud account the key-value store belongs to: an opaque id that
+   * stays the same for one account on this device, and null when nobody is
+   * signed in. Lets the store keep a queued write away from another account.
+   */
+  getAccountId: async () => {
+    if (!isApplePlatform()) return null
+    try {
+      return await getICloudIdentity()
+    }
+    catch (e) {
+      throw normalizeError(e, NAME)
+    }
+  },
+
   getItem: async (key: string) => {
     assertPlatform()
     try {
-      return await requireNativeModule().kvGetItem(key)
+      return await orNull(requireNativeModule().kvGetItem(key))
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -197,17 +212,7 @@ export const icloudKV: CloudProvider = {
     ),
 
   onAccountChange: (listener: (e: AccountChangeEvent) => void): Unsubscribe =>
-    subscribeNativeEvent<AccountChangeNativeEvent>(
-      'onAccountChange',
-      'accountChange',
-      (e) => {
-        listener({
-          status: toAccountStatus(e.status),
-          identityChanged: e.identityChanged,
-          provider: NAME,
-        })
-      }
-    ),
+    subscribeAccountEvents(NAME, NAME, listener),
 }
 
 /**

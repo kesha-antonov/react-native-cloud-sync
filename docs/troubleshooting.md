@@ -23,9 +23,21 @@ Natively, check in order:
 
 Over REST, CloudKit's `ACCESS_DENIED` also maps here: the user lacks rights to the record type, zone or database. Check the security roles in the Console; signing in again won't help.
 
-## `getAllKeys()` fails on CloudKit, but reads and writes work
+A request CloudKit rejects as invalid maps here too, and the message says what it rejected.
 
-The record type has no queryable index. Add a **Queryable** index on `recordName` for `KVBlob` in the CloudKit Console and deploy it to Production ([the schema](providers/cloudkit.md#getallkeys-needs-an-index)). `migrate()` and `clear()` use `getAllKeys()` and fail too.
+## `getAllKeys()` is slow on CloudKit
+
+On Android and the web, the record type has no queryable index on `recordName`. CloudKit then refuses the query, and the keys are read from the zone's change feed, which also goes through every record that was removed. Add a **Queryable** index on `recordName` for `KVBlob` in the CloudKit Console and deploy it to Production ([the index](providers/cloudkit.md#the-index-for-getallkeys)). `getAllKeys()` rejects with `Field 'recordName' is not marked queryable` when the change feed could not be read either; the index is the way out there too.
+
+On Apple platforms only the first listing on a device is slow, in a zone with a long history. After that a listing asks [only for what is new](providers/cloudkit.md#how-the-keys-are-listed).
+
+`migrate()`, `clear()` and `getAllItems()` list the keys first, so they are slow for the same reason.
+
+## CloudKit values saved by an earlier version are not found
+
+Up to 0.6.0 the key-value records were in the default zone. They are now in [a zone of their own](providers/cloudkit.md#where-the-records-are), and the old ones are not read. They are still in the user's database: an app that needs them can read them with the earlier version and save them again with this one.
+
+Assets and backups did not move. Their records are deleted with `cloudKitAssets.remove()` and `cloudKitBackup.remove()`, no longer with `cloudKit.removeItem()`.
 
 ## CloudKit works in debug and fails in the release build
 
@@ -37,9 +49,19 @@ Check that both devices use the same iCloud account and the same environment (De
 
 ## Android CloudKit stops working after a while
 
-Expected: see [the constraint](providers/cloudkit.md#the-constraint-on-android-and-web). On `ERR_AUTH_EXPIRED`, prompt for sign-in instead of retrying.
+Expected: see [the constraint](providers/cloudkit.md#the-constraint-on-android-and-web). On `ERR_AUTH_EXPIRED`, and on the `ERR_NOT_SIGNED_IN` that [follows it](#err_not_signed_in-although-the-app-has-a-token), prompt for sign-in instead of retrying.
 
 If it stops after exactly one request, check that the token is persisted, not re-read from an empty store.
+
+## `ERR_NOT_SIGNED_IN` although the app has a token
+
+The token was refused: Google Drive answered HTTP 401 for it, or the CloudKit session over REST has ended. `onAuthExpired` was called once when that happened. Until `getAccessToken` or `getAuthToken` returns another token, the provider reports itself signed out and a store skips it. Sign the user in again and return the new token.
+
+Or one of these functions rejected. Anything but a failure of the network counts as nobody being signed in, and the `cause` of the error a direct call to the provider rejects with says what it was.
+
+## `ERR_AUTH_EXPIRED` although the user has just signed in
+
+Read the message. If it says `please check you have the correct API Token for this container`, CloudKit refused the API token, not the user's session, and signing in again changes nothing. Check that `apiToken`, `containerIdentifier` and `environment` in `configureCloudKit` belong together: a token is made for one container and one environment.
 
 ## The Apple ID sign-in WebView does nothing on Android
 
@@ -59,7 +81,7 @@ The outbox defaults to in-memory. Pass `outboxStorage` backed by MMKV or another
 
 ## Reads are slow on Google Drive
 
-File ids are cached after the first lookup, but a cold start pays one query per key. For many keys at launch, prefer one larger blob. See [Performance notes](providers/google-drive.md#performance-notes).
+Drive has no batch endpoint for content, so every value is a request of its own, 6 at a time. Ask for many keys in one `multiGet`, not one after another, and for many small values at launch prefer one larger blob. See [Performance notes](providers/google-drive.md#performance-notes).
 
 ## An oversized write fails locally
 
@@ -89,15 +111,17 @@ First check what that call site does with `null`.
 
 ## Queued writes vanish after the user switches account
 
-Intentional: see [account switches](store.md#account-switches). Outbox entries carry no account identity, so they are dropped on `identityChanged` instead of flushed into the new account.
+Intentional: see [account switches](store.md#account-switches). The queue belongs to the previous user, so it is dropped instead of flushed into the new account, and `onDropped` reports each write with reason `accountChanged`. Signing out and back in to the same account keeps it.
 
 If those writes must survive, keep the value locally (MMKV) and write it again for the new account if it still belongs there.
 
 ## A transfer hangs forever
 
-React Native's `fetch` has no timeout. The REST clients default to 30s (CloudKit) and 60s (Drive); `createCloudStore({ timeoutMs })` also bounds native calls.
+Every request has a time limit, natively and over REST ([the limits](store.md#timeouts)). A file transfer has none as a whole, because a large file takes as long as it takes: show its progress and offer to [cancel it](recipes.md#cancel-a-large-transfer).
 
 `ERR_TIMEOUT` means the wait was abandoned; the operation may still be in flight, so it is retryable.
+
+What the library can't limit is a provider or a `codec` of your own that never settles. The first is covered by `createCloudStore({ timeoutMs })`, the second by nothing.
 
 ## The iCloud Drive folder does not appear in Files.app
 

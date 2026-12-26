@@ -1,14 +1,21 @@
 import { Platform } from 'react-native'
 
-import { getNativeModule, hasNativeModule, requireNativeModule, subscribeNativeEvent } from '../internal/nativeModule'
+import {
+  assertStillSignedIn, getNativeCloudKitAccount, hasNativeModule, noteAccount, noteCloudKitUser, orNull,
+  readForAccount, requireNativeModule, subscribeAccountEvents, subscribeNativeEvent,
+} from '../internal/nativeModule'
 import { getCloudKitClient, getSharedFileAdapter, isCloudKitConfigured } from '../config'
 import {
-  CloudKitRestClient, type CloudKitRestConfig, ENCRYPTED_RECORD_PREFIX, MAX_ASSET_UPLOAD_BYTES,
+  type CloudKitPin, CloudKitRestClient, type CloudKitRestConfig, ENCRYPTED_RECORD_PREFIX, KV_ZONE,
+  MAX_ASSET_UPLOAD_BYTES,
 } from '../internal/cloudKitRest'
-import { CloudSyncError, ErrorCode, normalizeError, unsupportedPlatform } from '../errors'
+import { cancelled, CloudSyncError, ErrorCode, errorFrom, normalizeError, unsupportedPlatform } from '../errors'
+import { type Binding, type KeyValueMethods, withAccountViews } from '../internal/accountViews'
+import { coalesceKeyValue, type KeyValueCalls } from '../internal/coalesce'
 import { toAccountStatus } from '../internal/enums'
-import { getNativeRecords, throwIfFailed } from '../internal/nativeBatch'
-import { base64ToBytes, bytesToBase64 } from '../internal/base64'
+import { gatherNative, getNativeRecords, throwIfFailed } from '../internal/nativeBatch'
+import { readFile, sizeOfFile, writeFile } from '../internal/localFiles'
+import { createWriteOrder } from '../internal/writeOrder'
 import type {
   AccountChangeEvent,
   AccountStatus,
@@ -17,13 +24,13 @@ import type {
   ProviderName,
   Unsubscribe,
 } from '../types'
-import type {
-  AccountChangeNativeEvent,
-  AssetProgressNativeEvent,
-} from '../specs/NativeRNCloudSync'
+import type { AssetProgressNativeEvent } from '../specs/NativeRNCloudSync'
 
 const NAME = 'cloudKit' as const
 const RECORD_TYPE = 'KVBlob'
+
+/** Bytes of a downloaded asset handed to the file adapter at once. */
+const WRITE_PIECE_BYTES = 4 * 1024 * 1024
 
 /**
  * CloudKit private database.
@@ -40,6 +47,17 @@ const RECORD_TYPE = 'KVBlob'
  * suited to a deliberate import/export ("bring my iPhone data over"), not to a
  * silent always-on backup. `googleDrive` is the better continuous backend there.
  */
+
+/**
+ * Writes a downloaded asset to its file. An adapter may take base64, and all of
+ * a 50 MB asset at once would be another 67 MB in memory next to the bytes.
+ */
+async function writeInPieces(uri: string, bytes: Uint8Array): Promise<void> {
+  const adapter = getSharedFileAdapter()
+  await writeFile(adapter, uri, bytes.subarray(0, WRITE_PIECE_BYTES), true)
+  for (let start = WRITE_PIECE_BYTES; start < bytes.length; start += WRITE_PIECE_BYTES)
+    await writeFile(adapter, uri, bytes.subarray(start, start + WRITE_PIECE_BYTES), false)
+}
 
 /** True when this platform talks to CloudKit natively rather than over REST. */
 function isNative(): boolean {
@@ -72,7 +90,134 @@ function plainKeys(names: string[]): string[] {
   return names.filter(n => !n.startsWith(ENCRYPTED_RECORD_PREFIX))
 }
 
-export const cloudKit: CloudProvider = {
+/** The key-value calls natively, through the framework. */
+const nativeCalls: KeyValueCalls<unknown> = {
+  getItem: key => orNull(requireNativeModule().ckGetRecord(RECORD_TYPE, key, KV_ZONE, false)),
+  getItemWithMeta: async key => (await getNativeRecords(RECORD_TYPE, [key], false, NAME))[0],
+  setItem: (key, value) => requireNativeModule().ckSaveRecord(RECORD_TYPE, key, value, KV_ZONE, false),
+  removeItem: async (key) => {
+    await requireNativeModule().ckDeleteRecord(key, KV_ZONE)
+  },
+  multiGet: async keys => (await getNativeRecords(RECORD_TYPE, keys, false, NAME)).map(r => r?.value ?? null),
+  multiGetWithMeta: keys => getNativeRecords(RECORD_TYPE, keys, false, NAME),
+  multiSet: async (entries) => {
+    if (entries.length === 0) return
+    throwIfFailed(await requireNativeModule().ckSaveRecords(
+      RECORD_TYPE, entries.map(([key]) => key), entries.map(([, value]) => value), KV_ZONE, false
+    ), NAME)
+  },
+  multiRemove: async (keys) => {
+    if (keys.length > 0) throwIfFailed(await requireNativeModule().ckDeleteRecords(keys, KV_ZONE), NAME)
+  },
+}
+
+/** The same through a REST client. */
+function restCalls(client: CloudKitRestClient): KeyValueCalls<CloudKitPin> {
+  return {
+    getItem: (key, pin) => client.getRecord(key, RECORD_TYPE, pin),
+    getItemWithMeta: (key, pin) => client.getRecordWithMeta(key, RECORD_TYPE, pin),
+    setItem: (key, value, pin) => client.saveRecord(key, value, RECORD_TYPE, pin),
+    removeItem: (key, pin) => client.deleteRecord(key, RECORD_TYPE, true, pin),
+    multiGet: (keys, pin) => client.getRecords(keys, RECORD_TYPE, pin),
+    multiGetWithMeta: (keys, pin) => client.getRecordsWithMeta(keys, RECORD_TYPE, pin),
+    multiSet: (entries, pin) => client.saveRecords(entries, RECORD_TYPE, pin),
+    multiRemove: (keys, pin) => client.deleteRecords(keys, RECORD_TYPE, pin),
+  }
+}
+
+/** Everything one path does with keys: natively, or through one REST client. */
+interface KeyAccess {
+  /**
+   * Calls for one key that are made at the same time share a request: a screen
+   * full of hooks, or a `Promise.all` over `setItem`. CloudKit takes the writes
+   * to a zone one after another whatever the client does, so fifty saves at
+   * once took as long as fifty in a row.
+   */
+  calls: KeyValueCalls<CloudKitPin>
+  list: (pin?: CloudKitPin) => Promise<string[]>
+  /** Notes who is signed in, for a call that is not sent at once. Natively that is seen to where it is needed. */
+  begin?: () => CloudKitPin
+  /** Rejects when an answer is no longer about the one who is signed in. */
+  assertStillThere?: (pin: CloudKitPin) => Promise<void>
+}
+
+const nativeAccess: KeyAccess = {
+  calls: gatherNative(nativeCalls, NAME),
+  list: () => readForAccount(() => requireNativeModule().ckListRecordNames(RECORD_TYPE, KV_ZONE), NAME),
+}
+
+const restAccess = new WeakMap<CloudKitRestClient, KeyAccess>()
+
+/** One per client, so that a provider and what its `forCurrentAccount` returns share their requests. */
+function accessThrough(client: CloudKitRestClient): KeyAccess {
+  const known = restAccess.get(client)
+  if (known != null) return known
+  const access: KeyAccess = {
+    // The client has one request on its way at a time, so what is asked for
+    // meanwhile has to wait in any case.
+    calls: coalesceKeyValue(restCalls(client), { atOnce: { reads: 1, writes: 1 }, signInOf: pin => pin.session }),
+    list: pin => client.queryRecordNames(RECORD_TYPE, pin),
+    begin: () => client.begin(),
+    assertStillThere: pin => client.assertStillThere(pin),
+  }
+  restAccess.set(client, access)
+  return access
+}
+
+/**
+ * What a provider does with keys. `access` is asked every time, since the REST
+ * client can be configured at any point. With a `pin`, all of it is for the
+ * sign-in that was noted under and no other.
+ */
+function keyValue(name: ProviderName, access: () => KeyAccess, pin?: CloudKitPin): KeyValueMethods {
+  /** Refuses keys of `cloudKitEncrypted`, and puts the provider's name on errors. */
+  async function on<T>(
+    keys: string[],
+    call: (access: KeyAccess, pin: CloudKitPin | undefined) => Promise<T>
+  ): Promise<T> {
+    for (const key of keys) assertPlainKey(key, name)
+    try {
+      const through = access()
+      return await call(through, pin ?? through.begin?.())
+    }
+    catch (e) {
+      throw errorFrom(e, name)
+    }
+  }
+
+  /** A read. Whoever has a `pin` sees to it themselves what the answer is worth by the time it is there. */
+  const read: typeof on = (keys, call) => on(keys, async (through, mine) => {
+    const answer = await call(through, mine)
+    if (pin == null && mine != null) await through.assertStillThere?.(mine)
+    return answer
+  })
+
+  return {
+    getItem: key => read([key], ({ calls }, mine) => calls.getItem(key, mine)),
+    /** The value with the time the server last changed it. */
+    getItemWithMeta: key => read([key], ({ calls }, mine) => calls.getItemWithMeta(key, mine)),
+    setItem: (key, value) => on([key], ({ calls }, mine) => calls.setItem(key, value, mine)),
+    removeItem: key => on([key], ({ calls }, mine) => calls.removeItem(key, mine)),
+    getAllKeys: () => read([], async ({ list }, mine) => plainKeys(await list(mine))),
+    multiGet: keys => read(keys, ({ calls }, mine) => calls.multiGet(keys, mine)),
+    /** {@link CloudProvider.multiGet} with server modification times. */
+    multiGetWithMeta: keys => read(keys, ({ calls }, mine) => calls.multiGetWithMeta(keys, mine)),
+    multiSet: entries => on(entries.map(([key]) => key), ({ calls }, mine) => calls.multiSet(entries, mine)),
+    multiRemove: keys => on(keys, ({ calls }, mine) => calls.multiRemove(keys, mine)),
+  }
+}
+
+/** The methods of a provider that goes through `client`, for the sign-in of this moment. */
+function boundTo(client: CloudKitRestClient, name: ProviderName): Binding {
+  const pin = client.begin()
+  return {
+    methods: { ...keyValue(name, () => accessThrough(client), pin), getAccountId: () => client.getAccountId(pin) },
+    signIn: () => client.signInOf(pin),
+    isSignedIn: () => client.wasSignedIn(pin),
+  }
+}
+
+export const cloudKit: CloudProvider = withAccountViews({
   name: NAME,
 
   isAvailable: async () => {
@@ -115,143 +260,30 @@ export const cloudKit: CloudProvider = {
     }
   },
 
-  getItem: async (key: string) => {
-    assertPlainKey(key, NAME)
-    try {
-      if (isNative()) return await requireNativeModule().ckGetRecord(RECORD_TYPE, key, null, false)
-      return await getCloudKitClient().getRecord(key)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  /** Which iCloud user is signed in. Over REST the token does not say, so null there. */
-  getAccountId: async () => {
-    if (!isNative()) return null
-    try {
-      return await requireNativeModule().ckGetUserId()
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  /** The value with the time the server last changed it. */
-  getItemWithMeta: async (key: string) => {
-    assertPlainKey(key, NAME)
-    try {
-      if (isNative()) return (await getNativeRecords(RECORD_TYPE, [key], false, NAME))[0]
-      return await getCloudKitClient().getRecordWithMeta(key)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
   /**
-   * Reads many records in one request.
+   * Which iCloud user is signed in.
    *
-   * This is the difference between one round trip and N - and between one
-   * rate-limit budget and N.
+   * Natively the device knows, also offline: see `getNativeCloudKitAccount`.
+   * Over REST it is what the app says (`getAccountId` in the config), or what
+   * CloudKit answers for the token, asked once per sign-in.
    */
-  multiGet: async (keys: string[]) => {
-    for (const key of keys) assertPlainKey(key, NAME)
+  getAccountId: async () => {
     try {
-      if (isNative())
-        return (await getNativeRecords(RECORD_TYPE, keys, false, NAME)).map(r => r?.value ?? null)
-      return await getCloudKitClient().getRecords(keys)
+      if (isNative()) return await getNativeCloudKitAccount()
+      return isCloudKitConfigured() ? await getCloudKitClient().getAccountId() : null
     }
     catch (e) {
       throw normalizeError(e, NAME)
     }
   },
 
-  /** {@link multiGet} with server modification times. */
-  multiGetWithMeta: async (keys: string[]) => {
-    for (const key of keys) assertPlainKey(key, NAME)
-    try {
-      if (isNative()) return await getNativeRecords(RECORD_TYPE, keys, false, NAME)
-      return await getCloudKitClient().getRecordsWithMeta(keys)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  multiSet: async (entries: [string, string][]) => {
-    for (const [key] of entries) assertPlainKey(key, NAME)
-    try {
-      if (isNative()) {
-        if (entries.length > 0)
-          throwIfFailed(await requireNativeModule().ckSaveRecords(
-            RECORD_TYPE, entries.map(([key]) => key), entries.map(([, value]) => value), null, false
-          ), NAME)
-        return
-      }
-      await getCloudKitClient().saveRecords(entries)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  multiRemove: async (keys: string[]) => {
-    for (const key of keys) assertPlainKey(key, NAME)
-    try {
-      if (isNative()) {
-        if (keys.length > 0) throwIfFailed(await requireNativeModule().ckDeleteRecords(keys, null), NAME)
-        return
-      }
-      await getCloudKitClient().deleteRecords(keys)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
+  /** Native where the framework is there, the configured REST client everywhere else. Decided per call. */
+  ...keyValue(NAME, () => (isNative() ? nativeAccess : accessThrough(getCloudKitClient()))),
 
   clearCaches: () => {
     // The memoised reachability answer was recorded for the previous account's
     // web auth token and says nothing about the new one.
     if (!isNative() && isCloudKitConfigured()) getCloudKitClient().clearCache()
-  },
-
-  setItem: async (key: string, value: string) => {
-    assertPlainKey(key, NAME)
-    try {
-      if (isNative()) {
-        await requireNativeModule().ckSaveRecord(RECORD_TYPE, key, value, null, false)
-        return
-      }
-      await getCloudKitClient().saveRecord(key, value)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  removeItem: async (key: string) => {
-    assertPlainKey(key, NAME)
-    try {
-      if (isNative()) {
-        await requireNativeModule().ckDeleteRecord(key, null)
-        return
-      }
-      await getCloudKitClient().deleteRecord(key)
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
-  },
-
-  getAllKeys: async () => {
-    try {
-      if (isNative()) return plainKeys(await requireNativeModule().ckQueryRecordNames(RECORD_TYPE, null))
-      return plainKeys(await getCloudKitClient().queryRecordNames())
-    }
-    catch (e) {
-      throw normalizeError(e, NAME)
-    }
   },
 
   /**
@@ -266,31 +298,30 @@ export const cloudKit: CloudProvider = {
    *
    * Implementing it properly is not a small gap to paper over. CloudKit reports
    * record changes through `CKFetchRecordZoneChangesOperation` with a server
-   * change token, and that only works in a **custom zone** - the default zone,
-   * which this provider uses so that record names stay addressable from the
-   * REST client, does not support change tokens at all. The alternatives are a
+   * change token that somebody has to keep and ask with, or through a
    * `CKDatabaseSubscription` delivered over APNs, which needs push entitlements
    * and a silent-notification handler in the host app. Either is a real feature
-   * with a schema or entitlement cost, not a missing line.
+   * with a storage or entitlement cost, not a missing line.
    *
    * Until then: `cloudKit.onRemoteChange == null` is checkable, `icloudKV` and
    * `googleDrive` both report changes, and `onAccountChange` below does fire.
    */
 
-  onAccountChange: (listener: (e: AccountChangeEvent) => void): Unsubscribe => {
-    if (getNativeModule() == null) return () => undefined
-    return subscribeNativeEvent<AccountChangeNativeEvent>(
-      'onAccountChange',
-      'accountChange',
-      (e) => {
-        listener({
-          status: toAccountStatus(e.status),
-          identityChanged: e.identityChanged,
-          provider: NAME,
-        })
-      }
-    )
+  /**
+   * Account changes, where the device reports them. Over REST nothing does, so
+   * there the property is absent, for the reason `onRemoteChange` is: the store
+   * takes a provider that has it to tell of every switch, and what it would
+   * conclude from the silence of a listener that is never called is wrong.
+   */
+  get onAccountChange(): CloudProvider['onAccountChange'] {
+    return isNative() ? onNativeAccountChange : undefined
   },
+// Over REST only. Natively the device tells of another user signing in, which is what the store goes by there.
+}, () => (isNative() || !isCloudKitConfigured() ? null : boundTo(getCloudKitClient(), NAME)))
+
+function onNativeAccountChange(listener: (e: AccountChangeEvent) => void): Unsubscribe {
+  noteCloudKitUser()
+  return subscribeAccountEvents(NAME, NAME, listener)
 }
 
 /**
@@ -312,7 +343,7 @@ export function createCloudKitProvider(
   const client = new CloudKitRestClient(config)
   const name = config.name ?? NAME
 
-  return {
+  return withAccountViews({
     name,
 
     isAvailable: async () => {
@@ -329,103 +360,26 @@ export function createCloudKitProvider(
         return await client.hasAuthToken() ? 'available' : 'noAccount'
       }
       catch (e) {
-        throw normalizeError(e, name)
+        throw errorFrom(e, name)
       }
     },
 
-    getItem: async (key: string) => {
-      assertPlainKey(key, name)
+    /** Who is signed in, where the config tells: see `getAccountId` there. */
+    getAccountId: async () => {
       try {
-        return await client.getRecord(key)
+        return await client.getAccountId()
       }
       catch (e) {
-        throw normalizeError(e, name)
+        throw errorFrom(e, name)
       }
     },
 
-    getItemWithMeta: async (key: string) => {
-      assertPlainKey(key, name)
-      try {
-        return await client.getRecordWithMeta(key)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    setItem: async (key: string, value: string) => {
-      assertPlainKey(key, name)
-      try {
-        await client.saveRecord(key, value)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    removeItem: async (key: string) => {
-      assertPlainKey(key, name)
-      try {
-        await client.deleteRecord(key)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    getAllKeys: async () => {
-      try {
-        return plainKeys(await client.queryRecordNames())
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    multiGet: async (keys: string[]) => {
-      for (const key of keys) assertPlainKey(key, name)
-      try {
-        return await client.getRecords(keys)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    multiGetWithMeta: async (keys: string[]) => {
-      for (const key of keys) assertPlainKey(key, name)
-      try {
-        return await client.getRecordsWithMeta(keys)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    multiSet: async (entries: [string, string][]) => {
-      for (const [key] of entries) assertPlainKey(key, name)
-      try {
-        await client.saveRecords(entries)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
-
-    multiRemove: async (keys: string[]) => {
-      for (const key of keys) assertPlainKey(key, name)
-      try {
-        await client.deleteRecords(keys)
-      }
-      catch (e) {
-        throw normalizeError(e, name)
-      }
-    },
+    ...keyValue(name, () => accessThrough(client)),
 
     clearCaches: () => {
       client.clearCache()
     },
-  }
+  }, () => boundTo(client, name))
 }
 
 /** Custom zones. Native only - the REST client uses the default zone. */
@@ -474,8 +428,30 @@ function publishRestAssetProgress(e: AssetProgressEvent): void {
     }
 }
 
+interface AssetWrite {
+  zone: string
+  record: string
+  /** None for a removal, which takes every field of the record. */
+  field?: string
+}
+
+const assetWrites = createWriteOrder<AssetWrite>((a, b) =>
+  a.zone === b.zone && a.record === b.record && (a.field == null || b.field == null || a.field === b.field))
+
+/**
+ * For a native call that has to wait, which must not go to whoever has signed
+ * in since. Over REST a pin says from the start whose it is.
+ */
+function holdForAccount(): () => Promise<void> {
+  const noted = noteAccount()
+  return () => assertStillSignedIn(noted, NAME)
+}
+
 /**
  * Binary assets (`CKAsset`).
+ *
+ * What is asked for last stays: a `save` or `remove` waits for the earlier ones
+ * of the same record and field.
  *
  * Native on iOS/macOS. On Android and web, `save`/`fetch` go through CloudKit
  * Web Services' own asset-upload protocol (request a single-use upload URL,
@@ -513,15 +489,16 @@ export const assets = {
     // Same namespace rule as the key-value methods: an asset write must not be
     // able to address - and overwrite - a cloudKitEncrypted record.
     assertPlainKey(options.recordName, NAME)
+    const write = { zone: options.zoneName ?? '', record: options.recordName, field: options.fieldName }
     if (isNative()) {
       try {
-        await requireNativeModule().ckSaveAsset(
+        await assetWrites.run(write, () => requireNativeModule().ckSaveAsset(
           options.recordType ?? RECORD_TYPE,
           options.recordName,
           options.fieldName,
           options.fileUri,
           options.zoneName ?? null
-        )
+        ), holdForAccount)
       }
       catch (e) {
         throw normalizeError(e, NAME)
@@ -541,32 +518,37 @@ export const assets = {
       // first rather than being masked by a missing file adapter.
       const client = getCloudKitClient()
       const adapter = getSharedFileAdapter()
-      const size = await adapter.statSize(options.fileUri)
-      if (size > MAX_ASSET_UPLOAD_BYTES)
-        throw new CloudSyncError(
-          ErrorCode.PAYLOAD_TOO_LARGE,
-          `[RNCloudSync] '${options.fileUri}' is ${size} bytes; CloudKit Web Services caps a single `
-          + `asset upload at ${MAX_ASSET_UPLOAD_BYTES} bytes. Use the googleDrive provider for larger `
-          + `files on Android and web.`,
-          { provider: NAME, limitBytes: MAX_ASSET_UPLOAD_BYTES, actualBytes: size }
-        )
+      // Whose file it is, is settled now. Reading it takes time.
+      const pin = client.begin()
+      await assetWrites.run(write, async () => {
+        const size = await sizeOfFile(adapter, options.fileUri)
+        if (size > MAX_ASSET_UPLOAD_BYTES)
+          throw new CloudSyncError(
+            ErrorCode.PAYLOAD_TOO_LARGE,
+            `[RNCloudSync] '${options.fileUri}' is ${size} bytes; CloudKit Web Services caps a single `
+            + `asset upload at ${MAX_ASSET_UPLOAD_BYTES} bytes. Use the googleDrive provider for larger `
+            + `files on Android and web.`,
+            { provider: NAME, limitBytes: MAX_ASSET_UPLOAD_BYTES, actualBytes: size }
+          )
 
-      const bytes = base64ToBytes(await adapter.readChunk(options.fileUri, 0, size))
-      await client.uploadAsset(
-        options.recordName,
-        options.fieldName,
-        bytes,
-        (bytesTransferred, bytesTotal) => publishRestAssetProgress({
-          recordName: options.recordName,
-          fieldName: options.fieldName,
-          bytesTransferred,
-          bytesTotal,
-        }),
-        options.recordType
-      )
+        const bytes = await readFile(adapter, options.fileUri, 0, size)
+        await client.uploadAsset(
+          options.recordName,
+          options.fieldName,
+          bytes,
+          (bytesTransferred, bytesTotal) => publishRestAssetProgress({
+            recordName: options.recordName,
+            fieldName: options.fieldName,
+            bytesTransferred,
+            bytesTotal,
+          }),
+          options.recordType,
+          pin
+        )
+      })
     }
     catch (e) {
-      throw normalizeError(e, NAME)
+      throw errorFrom(e, NAME)
     }
   },
 
@@ -586,6 +568,11 @@ export const assets = {
     options: {
       recordName: string
       fieldName: string
+      /**
+       * What `save` was given, if it was given one. Over REST a record of
+       * another type is refused; natively the type is not looked at.
+       */
+      recordType?: string
       zoneName?: string | null
       destinationUri?: string
     }
@@ -593,12 +580,12 @@ export const assets = {
     assertPlainKey(options.recordName, NAME)
     if (isNative())
       try {
-        return await requireNativeModule().ckFetchAsset(
+        return await readForAccount(() => orNull(requireNativeModule().ckFetchAsset(
           options.recordName,
           options.fieldName,
           options.zoneName ?? null,
           options.destinationUri ?? null
-        )
+        )), NAME)
       }
       catch (e) {
         throw normalizeError(e, NAME)
@@ -625,12 +612,59 @@ export const assets = {
           fieldName: options.fieldName,
           bytesTransferred,
           bytesTotal,
-        })
+        }),
+        options.recordType
       )
       if (bytes == null) return null
 
-      await getSharedFileAdapter().writeChunk(options.destinationUri, bytesToBase64(bytes))
+      await writeInPieces(options.destinationUri, bytes)
       return options.destinationUri
+    }
+    catch (e) {
+      throw errorFrom(e, NAME)
+    }
+  },
+
+  /**
+   * Deletes the record an asset is on, with everything else on that record.
+   * A record that is not there is not an error.
+   *
+   * Waits for a `save` to the record that is still running. {@link cancel} it
+   * first when it need not be finished.
+   *
+   * The key-value records live in a zone of their own, so
+   * `cloudKit.removeItem` does not reach a record `save` made.
+   */
+  remove: async (
+    options: {
+      recordName: string
+      /** What `save` was given, if it was given one. Only REST sends it. */
+      recordType?: string
+      zoneName?: string | null
+    }
+  ): Promise<void> => {
+    assertPlainKey(options.recordName, NAME)
+    const write = { zone: options.zoneName ?? '', record: options.recordName }
+    try {
+      if (isNative()) {
+        await assetWrites.run(
+          write,
+          () => requireNativeModule().ckDeleteRecord(options.recordName, options.zoneName ?? null),
+          holdForAccount
+        )
+        return
+      }
+      if (options.zoneName != null)
+        throw unsupportedPlatform(
+          NAME,
+          'Custom zones are implemented natively only; the REST client uses the default zone.'
+        )
+      const client = getCloudKitClient()
+      const pin = client.begin()
+      await assetWrites.run(
+        write,
+        () => client.deleteRecord(options.recordName, options.recordType ?? RECORD_TYPE, false, pin)
+      )
     }
     catch (e) {
       throw normalizeError(e, NAME)
@@ -645,17 +679,21 @@ export const assets = {
    * what identifies a transfer everywhere else in this API - `onProgress`
    * reports the same pair, so a UI already has it.
    *
-   * Native only, still - the REST transfer has no in-flight handle to cancel
-   * yet. Resolves `false` on Android/web rather than throwing, the same as
-   * before, so this is a known gap rather than a broken promise: a REST
-   * `save`/`fetch` cannot currently be stopped once started.
+   * A REST `save`/`fetch` cannot be stopped once it has started, for want of a
+   * handle to do it with. So on Android and web this only cancels a `save` that
+   * is still waiting for an earlier one, and otherwise resolves `false`.
    */
   cancel: async (
     options: { recordName: string; fieldName: string }
   ): Promise<boolean> => {
-    if (!isNative()) return false
+    // Those that wait first, or the end of the one ahead would start them.
+    const dropped = assetWrites.drop(
+      ({ record, field }) => record === options.recordName && field === options.fieldName,
+      () => cancelled(NAME)
+    )
+    if (!isNative()) return dropped
     try {
-      return await requireNativeModule().ckCancelAsset(options.recordName, options.fieldName)
+      return await requireNativeModule().ckCancelAsset(options.recordName, options.fieldName) || dropped
     }
     catch (e) {
       throw normalizeError(e, NAME)

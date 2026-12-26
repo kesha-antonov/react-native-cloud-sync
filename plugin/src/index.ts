@@ -1,9 +1,27 @@
-import {
-  type ConfigPlugin,
-  withEntitlementsPlist,
-  withInfoPlist,
-  createRunOncePlugin,
-} from '@expo/config-plugins'
+import type { ConfigPlugin } from '@expo/config-plugins'
+
+type ConfigPlugins = typeof import('@expo/config-plugins')
+
+/**
+ * The config plugins of the app's own `expo`, which this package names as a
+ * peer. It does not declare `@expo/config-plugins` for an app, so whether that
+ * one is found, and in which version, is up to how the package manager lays
+ * out node_modules.
+ *
+ * A checkout of this package has no `expo` beside it. There its tests and its
+ * example app get the `@expo/config-plugins` it is developed with.
+ */
+function loadConfigPlugins(): ConfigPlugins {
+  try {
+    return require('expo/config-plugins') as ConfigPlugins
+  }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw e
+    return require('@expo/config-plugins') as ConfigPlugins
+  }
+}
+
+const { createRunOncePlugin, withEntitlementsPlist, withInfoPlist } = loadConfigPlugins()
 
 const pkg = require('../../package.json') as { name: string; version: string }
 
@@ -50,6 +68,28 @@ export interface CloudSyncPluginOptions {
   documentsVisibleInFiles?: boolean
 }
 
+const BOOLEAN_OPTIONS = ['keyValueStore', 'cloudKit', 'iCloudDocuments', 'documentsVisibleInFiles'] as const
+
+/**
+ * Options come from app config, where nothing has held them to the types above.
+ * `"false"`, say from an environment variable, counts as true: it turned a
+ * capability on, and it showed the folder in Files.app that it was to hide.
+ */
+function checkOptions(opts: CloudSyncPluginOptions): void {
+  const fail = (name: keyof CloudSyncPluginOptions, expected: string): never => {
+    throw new Error(
+      `[react-native-cloud-sync] The plugin option ${name} must be ${expected}, `
+      + `not ${JSON.stringify(opts[name])}.`
+    )
+  }
+  for (const name of BOOLEAN_OPTIONS)
+    if (opts[name] != null && typeof opts[name] !== 'boolean') fail(name, 'true or false')
+
+  const folder: unknown = opts.documentsFolderName
+  if (folder != null && (typeof folder !== 'string' || folder.trim() === ''))
+    fail('documentsFolderName', 'a non-empty string')
+}
+
 /**
  * What an iCloud container identifier looks like: `iCloud.` followed by a
  * reverse-DNS name. Checked because the value is written verbatim into the
@@ -64,7 +104,12 @@ function resolveContainerIdentifier(
   bundleId: string | undefined
 ): string | undefined {
   const containerIdentifier = explicit ?? (bundleId != null ? `iCloud.${bundleId}` : undefined)
-  if (containerIdentifier != null && !CONTAINER_IDENTIFIER.test(containerIdentifier))
+  // The type first: `test` turns what it is given into a string, so a list with
+  // one valid identifier in it passed, and was written out as a list.
+  if (
+    containerIdentifier != null
+    && (typeof containerIdentifier !== 'string' || !CONTAINER_IDENTIFIER.test(containerIdentifier))
+  )
     throw new Error(
       `[react-native-cloud-sync] Invalid iCloud container identifier ${JSON.stringify(containerIdentifier)}. `
       + 'Expected iCloud.<reverse-dns>, e.g. iCloud.com.example.app: '
@@ -83,6 +128,7 @@ function resolveContainerIdentifier(
  */
 const withCloudSync: ConfigPlugin<CloudSyncPluginOptions | void> = (config, options) => {
   const opts = options ?? {}
+  checkOptions(opts)
   const keyValueStore = opts.keyValueStore ?? true
   const cloudKit = opts.cloudKit ?? true
   const iCloudDocuments = opts.iCloudDocuments ?? false
@@ -138,8 +184,12 @@ const withCloudSync: ConfigPlugin<CloudSyncPluginOptions | void> = (config, opti
     if (keyValueStore)
       // The token form is what Xcode writes; it resolves at build time and
       // avoids hardcoding the team prefix into source control.
+      //
+      // Only where the app has none. One it set itself names the store it
+      // shares with another of its apps, and replacing that moved the app to an
+      // empty store of its own.
       entitlements['com.apple.developer.ubiquity-kvstore-identifier']
-        = '$(TeamIdentifierPrefix)$(CFBundleIdentifier)'
+        ??= '$(TeamIdentifierPrefix)$(CFBundleIdentifier)'
 
     return mod
   })

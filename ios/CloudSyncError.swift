@@ -149,6 +149,15 @@ enum CloudSyncError: Error {
                 message: "CloudKit container or entitlement problem: \(error.localizedDescription)",
                 info: info
             )
+        // A request the schema does not allow, such as a query on a record type
+        // without a queryable index. Over REST the same request comes back as
+        // BAD_REQUEST, which has this code too.
+        case .invalidArguments:
+            return .coded(
+                code: CloudSyncErrorCode.containerMisconfigured,
+                message: "CloudKit rejected the request: \(error.localizedDescription)",
+                info: info
+            )
         case .operationCancelled:
             return .coded(
                 code: CloudSyncErrorCode.cancelled,

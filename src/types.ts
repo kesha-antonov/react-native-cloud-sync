@@ -55,9 +55,9 @@ export interface AssetProgressEvent {
   bytesTotal: number
 }
 
-/** The providers this package ships. */
 export type { AutoFlushConfig }
 
+/** The providers this package ships. */
 export type BuiltInProviderName
   = | 'icloudKV'
     | 'cloudKit'
@@ -119,8 +119,9 @@ export interface CloudProvider {
   getAllKeys: () => Promise<string[]>
 
   /**
-   * Reads many keys in one go. Optional: the store falls back to sequential
-   * {@link getItem} calls when a provider does not implement it.
+   * Reads many keys in one go. Optional: the store falls back to a
+   * {@link getItem} for each, a few at a time, when a provider does not
+   * implement it.
    *
    * Worth implementing whenever the backend has a batch endpoint - CloudKit Web
    * Services' `/records/lookup` and `/records/modify` both take arrays, so the
@@ -150,6 +151,17 @@ export interface CloudProvider {
   multiRemove?: (keys: string[]) => Promise<void>
 
   /**
+   * Set where {@link multiSet} and {@link multiRemove} still take a request for
+   * every key, as on Google Drive.
+   *
+   * The store then works through its queue in smaller steps, because it takes
+   * off what was sent at the end of each: if the app is closed during a long
+   * one, all of that is sent again. Read repair goes a few keys at a time.
+   * Without batches at all, it does so anyway.
+   */
+  requestPerKey?: boolean
+
+  /**
    * Total and used bytes for this account, when the backend reports them.
    * Optional - `NSUbiquitousKeyValueStore` has no usage API.
    */
@@ -172,9 +184,32 @@ export interface CloudProvider {
    *
    * The store stamps queued writes with it, so a write queued for one account
    * is dropped instead of delivered once another has signed in, including while
-   * the app was not running. Called on the write path: cache the answer.
+   * the app was not running. Called when the provider is first seen available,
+   * on the write path and before every batch of a flush: cache the answer.
    */
   getAccountId?: () => Promise<string | null>
+
+  /**
+   * This provider, kept to the account that is signed in at this moment.
+   *
+   * For a provider that is not told when another user signs in, and therefore
+   * has no {@link onAccountChange}. The result works like the provider itself
+   * for as long as that account is there. After that its calls reject instead
+   * of reaching the next user's data: with `ERR_CANCELLED`, or with
+   * `ERR_ACCOUNT_UNDETERMINED` where it cannot tell whether it is another user.
+   *
+   * Its `getAccountId` keeps answering for the account it was made for. While it
+   * cannot find out which one that is, offline for example, it rejects with a
+   * retryable error. Null means that it never will, and `ERR_CANCELLED` that
+   * somebody else was just signing in, so that it is of neither of the two.
+   *
+   * The store calls this when an operation begins and sends all of it through
+   * the result. A write that waits for its turn, the removals after a listing
+   * and the repair after a read then stay with the user they were meant for.
+   *
+   * Returns at once and does not throw.
+   */
+  forCurrentAccount?: () => CloudProvider
 
   onRemoteChange?: (listener: (e: RemoteChangeEvent) => void) => Unsubscribe
 
@@ -238,18 +273,28 @@ export interface OutboxEntry {
   accountId?: string
   /**
    * Kept in memory only: a removal for a provider that was signed out at the
-   * time and cannot name its account. After a restart it could be anybody's.
+   * time, when nobody could tell for which account it is. After a restart it
+   * could be anybody's.
    */
   sessionOnly?: boolean
+  /**
+   * The value took the place of a removal that was still queued. When it is
+   * given up on, that removal stays in the queue, or a removed key would be back.
+   */
+  afterRemoval?: boolean
 }
 
-/** Why the store gave up on a queued write. Reported through {@link CloudStoreOptions.onDropped}. */
 /**
+ * Why the store gave up on a queued write. Reported through
+ * {@link CloudStoreOptions.onDropped}.
+ *
  * - `notRetryable` - the failure stopped being retryable; the user has to act on it.
  * - `tooManyAttempts` - {@link CloudStoreOptions.outboxMaxAttempts} was reached.
- * - `expired` - it sat in the queue longer than {@link CloudStoreOptions.outboxMaxAgeMs}.
+ * - `expired` - it sat in the queue longer than {@link CloudStoreOptions.outboxMaxAgeMs}, or
+ *   was left there by a provider the store has not used for at least 30 days.
  * - `queueFull` - the queue hit its cap and this was the oldest entry.
- * - `accountChanged` - a different account signed in, so it belongs to nobody now.
+ * - `accountChanged` - it was made by another user than the one signed in now, or nobody can
+ *   tell whose it is.
  * - `discarded` - `discardPendingWrites` removed it.
  */
 export type DropReason
@@ -281,13 +326,18 @@ export interface DroppedWrite {
  */
 export type WriteMode = 'failover' | 'mirror'
 
-/** One provider's copy of a key, as seen during a resolving read. */
+/**
+ * One provider's copy of a key, as seen during a resolving read, or the value
+ * that still waits to be sent there. That one comes right before the copy it is
+ * to replace, so one provider can be among the candidates twice.
+ */
 export interface ResolveCandidate {
   provider: ProviderName
   value: string
   /**
    * The server's own last-modified time in epoch millis, when the provider
-   * reported one (see {@link CloudProvider.getItemWithMeta}).
+   * reported one (see {@link CloudProvider.getItemWithMeta}). For a value that
+   * still waits to be sent it is the time it was queued.
    *
    * This is what {@link resolveByModifiedAt} orders on, and it is why that
    * resolver works on payloads the app never had to instrument.
@@ -300,19 +350,19 @@ export interface ResolveCandidate {
  *
  * The store holds opaque strings, so it cannot know which copy is newer - only
  * the app knows what its values mean. Returning `null` means "none of these",
- * which reads as absent.
+ * which reads as absent. Anything else but a string is an error of the read, and
+ * so is throwing.
  */
 export interface ResolveFn {
   (candidates: ResolveCandidate[]): string | null
   /**
    * Whether this resolver reads {@link ResolveCandidate.modifiedAt}.
    *
-   * A batched read only has to fetch server timestamps for a resolver that
-   * uses them, and fetching them can cost the batching itself. Left
-   * undefined, the store assumes it does and fetches them, so a custom
-   * resolver resolves identically through `getItem` and `multiGet`. Set it
-   * to `false` on a resolver that never looks at `modifiedAt` to keep
-   * `multiGet` a single request per provider. The built-in resolvers set it.
+   * Server timestamps are only fetched for a resolver that uses them. They can
+   * cost a request per read, on Google Drive for one, and the batching of
+   * `multiGet` where a provider only gives them key by key. Left undefined, the
+   * store assumes it does and fetches them. Set it to `false` on a resolver
+   * that never looks at `modifiedAt`. The built-in resolvers set it.
    */
   usesModifiedAt?: boolean
 }
@@ -353,7 +403,10 @@ export interface CloudStoreOptions {
    * populations converge: without it, the losing store keeps its old value and
    * every read pays to resolve again forever.
    *
-   * Best-effort - a failed repair never fails the read.
+   * Best-effort - a failed repair never fails the read. With a resolver that
+   * reads `modifiedAt`, nothing is copied unless every provider with timestamps
+   * has answered: the server gives a copy a new date, and it would win over a
+   * newer value from then on.
    */
   repairOnRead?: boolean
   tiering?: TieringConfig | 'auto' | 'off'
@@ -364,6 +417,12 @@ export interface CloudStoreOptions {
    * exactly the documented behaviour of react-native-cloud-storage today
    * ("the OS will not throw an error ... you'll need to check for an internet
    * connection before handing data to" it).
+   *
+   * A save rejects then also when only one of several providers has missed it,
+   * if reads come to that one first: it may go on giving an older value.
+   *
+   * What an earlier version of the app has left in the queue is still sent by
+   * `flushOutbox()`.
    */
   outbox?: boolean
   /**
@@ -377,25 +436,25 @@ export interface CloudStoreOptions {
    */
   outboxMaxEntries?: number
   /**
-   * Give up on a queued write after this many failed attempts. Default 12.
+   * Give up on a queued write after this many failed attempts. No limit by
+   * default: {@link outboxMaxAgeMs} is what ends the wait.
    *
-   * Being offline does not count: an attempt that never reached the server says
-   * nothing about the write, so only {@link outboxMaxAgeMs} bounds that.
+   * Being offline does not count, since an attempt that never reached the
+   * server says nothing about the write. A server that is down, asks for less
+   * or takes too long to answer does count and says hardly more, so a low
+   * number loses everything queued when that lasts. With 12 it takes about 23.5
+   * minutes.
    *
    * After the n-th failure the next retry waits 2^n seconds, capped at five
-   * minutes (or the server's `Retry-After`, when it sends one). With the
-   * default that is 2 + 4 + ... + 256 seconds plus three five-minute waits:
-   * about 23.5 minutes from the first retry to the last, at minimum. A retry
-   * only happens when a flush runs, so with infrequent flushes it spans longer
-   * in wall-clock time - {@link outboxMaxAgeMs} bounds that.
+   * minutes (or the server's `Retry-After`, when it sends one). A retry only
+   * happens when a flush runs, so it can take longer.
    */
   outboxMaxAttempts?: number
   /**
    * Give up on a queued write older than this. Default 7 days.
    *
-   * Time matters independently of attempt count: an app opened twice in a month
-   * accrues almost no attempts, and re-sending a fortnight-old value over
-   * whatever the user has done since is rarely what they want.
+   * Re-sending a fortnight-old value over whatever the user has done since, on
+   * this device or another one, is rarely what they want.
    */
   outboxMaxAgeMs?: number
   /** Called whenever a queued write is abandoned, with the reason. */
@@ -416,7 +475,9 @@ export interface CloudStoreOptions {
    */
   autoFlush?: boolean | AutoFlushConfig
   /**
-   * How long an `isAvailable()` answer is reused across operations. Default 3000.
+   * How long a yes of `isAvailable()` is reused across operations. Default 3000.
+   * A provider without a token for the user of the moment counts as signed out
+   * all the same.
    *
    * The store asks every provider before every operation, and for `icloudKV`
    * that is a bridge hop while for `googleDrive` it invokes the host's
@@ -459,19 +520,32 @@ export interface CloudStoreOptions {
    * Abandon a single provider operation that has not settled in this long,
    * with {@link ErrorCode.TIMEOUT}. Off by default.
    *
-   * React Native's `fetch` has no default timeout and neither does CloudKit's
-   * native stack, so a socket that never answers hangs the operation forever -
-   * including `isAvailable()`, which the store calls before everything else.
-   * A timeout is classified as retryable, so with the outbox on, a hung write
-   * is queued rather than lost.
+   * The built-in providers give up by themselves, after 30 seconds to two
+   * minutes. This is for less patience than that, and for a provider of the
+   * app's own that may never answer. It also covers `isAvailable()`, which the
+   * store calls before everything else. A timeout is classified as retryable,
+   * so with the outbox on, a hung write is queued rather than lost.
    */
   timeoutMs?: number
+  /**
+   * Hears of the failures no call rejects with: a write that one of several
+   * destinations refused, a queued write that failed again, a listing one
+   * provider could not give, a read repair, a storage that throws.
+   *
+   * Also of a copy that could not be read when another provider answered in its
+   * place, since that answer may be an older one. Not when the failure passes by
+   * itself, such as being offline: that would be reported with every read.
+   */
   onError?: (e: CloudSyncError) => void
 }
 
 /**
  * A two-way value transform, applied at the boundary between the store and its
  * providers. See {@link CloudStoreOptions.codec}.
+ *
+ * Both have to give a string. Anything else is an error: a missing value would
+ * delete what is stored on the way out, and read as "no such key" on the way in.
+ * Both have to settle too. Nothing limits how long they take.
  */
 export interface ValueCodec {
   /** Called with the app's value; the result is what the provider stores. */

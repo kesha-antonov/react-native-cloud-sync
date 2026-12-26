@@ -46,8 +46,8 @@ export interface BackupOptions {
  * This scopes that to the single transfer each call makes, and unsubscribes
  * when it settles - including on failure.
  *
- * Native only, same as `cloudKitAssets` - rejects with `ERR_UNSUPPORTED_PLATFORM`
- * on Android and web.
+ * Works wherever `cloudKitAssets` does: natively, and over REST with a
+ * `destinationUri` and within its size limit.
  */
 export const cloudKitBackup = {
   /**
@@ -86,6 +86,21 @@ export const cloudKitBackup = {
     finally {
       unsubscribe()
     }
+  },
+
+  /**
+   * Deletes the backup. One that was never saved is not an error.
+   *
+   * A `save` of it that is still running is cancelled first, so that it does
+   * not put the backup back after the delete. Over REST, where it cannot be
+   * cancelled, it is waited for.
+   */
+  remove: async (
+    options: Pick<BackupOptions, 'recordName' | 'fieldName' | 'zoneName'> = {}
+  ): Promise<void> => {
+    const recordName = options.recordName ?? DEFAULT_RECORD_NAME
+    await assets.cancel({ recordName, fieldName: options.fieldName ?? DEFAULT_FIELD_NAME })
+    await assets.remove({ recordName, zoneName: options.zoneName })
   },
 
   /**

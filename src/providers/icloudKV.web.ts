@@ -28,6 +28,7 @@ export const icloudKV: CloudProvider = {
   name: NAME,
   isAvailable: () => Promise.resolve(false),
   getAccountStatus: (): Promise<AccountStatus> => Promise.resolve('couldNotDetermine'),
+  getAccountId: () => Promise.resolve(null),
   getItem: reject,
   setItem: reject,
   removeItem: reject,

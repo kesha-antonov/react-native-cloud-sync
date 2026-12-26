@@ -64,13 +64,13 @@ export {
 
 export type { CloudKitRestConfig } from './internal/cloudKitRest'
 export type {
-  GoogleDriveConfig, GoogleDriveFileAdapter, GoogleDriveSessionStore, GoogleDriveUploadSession
+  GoogleDriveConfig, GoogleDriveSessionStore, GoogleDriveUploadSession
 } from './internal/googleDriveRest'
+export type { GoogleDriveByteAdapter, GoogleDriveFileAdapter } from './internal/localFiles'
 
-// The `GoogleDriveFileAdapter` contract is base64 in and base64 out, while every
-// modern filesystem API is byte-oriented - so the codec that bridges them ships
-// here rather than making each adapter author find one. Dependency-free and
-// Hermes-safe, which `Buffer`/`atob` are not.
+// For the app that has one of the two and needs the other: a `Uint8Array` to
+// keep as a value, or a filesystem library that deals in both. Dependency-free
+// and Hermes-safe, which `Buffer`/`atob` are not.
 export { base64ToBytes, bytesToBase64 } from './internal/base64'
 
 // Errors - the part callers branch on.
@@ -82,7 +82,7 @@ export {
   isRetryable,
   requiresUserAction
 } from './errors'
-export type { CloudSyncErrorInfo } from './errors'
+export type { BatchFailure, CloudSyncErrorInfo } from './errors'
 
 export type { BackupOptions, BackupProgressEvent } from './providers/cloudKitBackup'
 export type { DocumentEntry, DocumentFetchOptions } from './providers/icloudDocuments'

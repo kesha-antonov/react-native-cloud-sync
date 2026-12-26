@@ -34,6 +34,8 @@ There is no `iCloud.<bundle id>` fallback. Without the key, CloudKit is off for 
 
 The plugin's `containerIdentifier` (default `iCloud.<bundle id>`) must be `iCloud.` plus a reverse-DNS name: letters, digits, `-` and `_` separated by dots. Anything else, such as a wildcard or a `$(...)` build setting, fails the prebuild.
 
+The plugin checks the types of its options: a string such as `"false"` for a boolean fails the prebuild. If the app already sets `com.apple.developer.ubiquity-kvstore-identifier`, the plugin keeps it.
+
 iCloud Drive has its own optional key, `RNCloudSyncDocumentsContainerIdentifier`. See [iCloud Drive setup](providers/icloud-drive.md#setup).
 
 ### `synchronize()` is not a round trip
@@ -93,11 +95,11 @@ Both supported, from React Native 0.71:
 
 One Swift implementation sits behind both; the `.mm` file picks a base class with `#ifdef RCT_NEW_ARCH_ENABLED` and forwards. Event names differ per architecture (`onRemoteChange` vs `remoteChange`); the JS layer hides that.
 
-Native events that fire before the first JS listener are buffered and delivered on subscribe. They are coalesced (latest account status and transfer progress only, remote-change key lists merged) and capped at 64. On the Legacy Architecture, events that fire after every listener is removed are dropped, not replayed.
+Native events that fire before JavaScript listens for them are buffered by event name and delivered when the first listener for that event subscribes. They are coalesced (latest account status only, remote-change key lists merged) and capped at 64. Events that fire after every listener is removed are dropped, not replayed. Transfer progress is not buffered.
 
 React Native 0.82 removed the Legacy Architecture, so that path matters only on 0.81 and below.
 
-> **CI coverage.** The example app is Expo SDK 57 on React Native 0.86, which cannot run the
+> **CI coverage.** The example app is Expo SDK 58 on React Native 0.88, which cannot run the
 > Legacy Architecture. CI builds the example for the New Architecture, and separately builds
 > a generated bare React Native 0.81 fixture (the last version with the Legacy Architecture)
 > with this package and `RCT_NEW_ARCH_ENABLED=0`. That compiles the `#ifndef` half of the bridge.

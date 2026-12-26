@@ -1,339 +1,265 @@
 import { __resetConfig, configureGoogleDrive } from '../config'
-import { ErrorCode, type CloudSyncError } from '../errors'
-import { GoogleDriveClient, type GoogleDriveConfig } from '../internal/googleDriveRest'
+import type { GoogleDriveConfig } from '../internal/googleDriveRest'
 import { createGoogleDriveProvider, googleDrive } from '../providers/googleDrive'
 import type { RemoteChangeEvent } from '../types'
+import { each, fakeDrives, native, onOwnClock, wait } from './fakes'
 
-const rn = (globalThis as unknown as { __RNCloudSync: { setAppState: (s: string) => void } }).__RNCloudSync
+/** What other devices change in Google Drive. It tells no app by itself, so it is asked at an interval. */
 
-const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+onOwnClock()
 
-interface StoredFile { id: string; name: string; value: string; version: string; modifiedTime: string }
+const INTERVAL = 1000
+const pass = (ms = INTERVAL): Promise<void> => wait(ms)
 
-/**
- * Enough of Drive to hold files, list them and report changes. Behaves like the
- * real one where it matters here: names are not unique.
- */
-function fakeDrive(seed: [string, string][] = []) {
-  const files = new Map<string, StoredFile>()
-  const changes: { fileId: string; removed?: boolean; file?: StoredFile }[] = []
-  const calls: string[] = []
-  const state = { active: 0, peak: 0, user: 'alice', respond: null as null | ((call: string) => Response | null) }
-  let clock = 0
-
-  const store = (id: string, name: string, value: string): StoredFile => {
-    clock += 1
-    const file = { id, name, value, version: String(clock), modifiedTime: new Date(clock * 1000).toISOString() }
-    files.set(id, file)
-    changes.push({ fileId: id, file })
-    return file
-  }
-  const create = (name: string, value: string): StoredFile => store(`id-${clock + 1}`, name, value)
-  const remove = (id: string): void => {
-    files.delete(id)
-    changes.push({ fileId: id, removed: true })
-  }
-  for (const [name, value] of seed) create(name, value)
-
-  const reply = (body: unknown, status = 200, headers = {}): Response => ({
-    ok: status < 300,
-    status,
-    headers: new Headers(headers),
-    json: () => Promise.resolve(body),
-    text: () => Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)),
-  } as unknown as Response)
-
-  function handle(url: URL, init: RequestInit): Response {
-    const method = init.method ?? 'GET'
-    const id = decodeURIComponent(/\/files\/([^/?]+)/.exec(url.pathname)?.[1] ?? '')
-
-    if (url.pathname.endsWith('/about'))
-      return reply({ user: { permissionId: state.user } })
-    if (url.pathname.endsWith('/startPageToken')) return reply({ startPageToken: String(changes.length) })
-    if (url.pathname.endsWith('/changes')) {
-      const from = Number(url.searchParams.get('pageToken'))
-      return reply({ changes: changes.slice(from), newStartPageToken: String(changes.length) })
-    }
-    if (method === 'POST') {
-      const parts = (init.body as string).split('\r\n\r\n')
-      const { name } = JSON.parse(parts[1].split('\r\n')[0]) as { name: string }
-      return reply(create(name, parts[2].split('\r\n')[0]))
-    }
-    if (id === '') {
-      const names = [...(url.searchParams.get('q') ?? '').matchAll(/name='([^']*)'/g)].map(m => m[1])
-      return reply({ files: [...files.values()].filter(f => names.length === 0 || names.includes(f.name)) })
-    }
-    const file = files.get(id)
-    if (file == null) return reply({}, 404)
-    if (method === 'DELETE') {
-      remove(id)
-      return reply('', 204)
-    }
-    if (method === 'PATCH') return reply(store(id, file.name, init.body as string))
-    return reply(file.value)
-  }
-
-  const fetchImpl = (async (raw: string, init: RequestInit) => {
-    const url = new URL(raw)
-    const call = `${init.method ?? 'GET'} ${url.pathname.split('/').pop()!}`
-    calls.push(call)
-    state.active += 1
-    state.peak = Math.max(state.peak, state.active)
-    await wait(2)
-    state.active -= 1
-    return state.respond?.(call) ?? handle(url, init)
-  }) as unknown as typeof fetch
-
-  return { files, calls, state, create, store, remove, reply, fetchImpl }
-}
-
-type Drive = ReturnType<typeof fakeDrive>
-
-function clientFor(drive: Drive, config: Partial<GoogleDriveConfig> = {}): GoogleDriveClient {
-  return new GoogleDriveClient({ getAccessToken: () => 'token', fetchImpl: drive.fetchImpl, ...config })
-}
-
-const valuesOf = (drive: Drive): string[] => [...drive.files.values()].map(f => f.value)
-
-describe('one name, one file', () => {
-  it('two first writes at once make one file holding the later value', async () => {
-    const drive = fakeDrive()
-    const client = clientFor(drive)
-    await Promise.all([client.setItem('k', 'first'), client.setItem('k', 'second')])
-    expect(valuesOf(drive)).toEqual(['second'])
+function setup(config: Partial<GoogleDriveConfig> = {}) {
+  const drives = fakeDrives({ a1: 'alice', a2: 'alice', b1: 'bob' })
+  const app = { token: 'a1' }
+  const provider = createGoogleDriveProvider({
+    getAccessToken: () => app.token, fetchImpl: drives.fetchImpl, changePollIntervalMs: INTERVAL, ...config,
   })
-
-  it('removeItem deletes every copy, so an older one cannot come back', async () => {
-    const drive = fakeDrive([['k', 'older'], ['k', 'newer']])
-    const client = clientFor(drive)
-    expect(await client.getItem('k')).toBe('newer')
-    await client.removeItem('k')
-    expect(await client.getItem('k')).toBeNull()
-  })
-
-  it('a write follows a file that was replaced elsewhere instead of adding a second', async () => {
-    const drive = fakeDrive([['k', 'old']])
-    const client = clientFor(drive)
-    await client.getItem('k')
-    drive.remove([...drive.files.keys()][0])
-    drive.create('k', 'theirs')
-
-    await client.setItem('k', 'mine')
-    expect(valuesOf(drive)).toEqual(['mine'])
-  })
-})
-
-it('getItemWithMeta never lends an old value the time of a newer write', async () => {
-  const drive = fakeDrive([['k', 'old']])
-  const client = clientFor(drive)
-  const listedAt = Date.parse([...drive.files.values()][0].modifiedTime)
-  const writes: Promise<void>[] = []
-  const id = [...drive.files.keys()][0]
-  drive.state.respond = (call) => {
-    if (call !== `GET ${id}` || writes.length > 0) return null
-    // The download answers with the old content while a write goes through.
-    writes.push(client.setItem('k', 'new'))
-    return drive.reply('old')
-  }
-  const read = await client.getItemWithMeta('k')
-  await Promise.all(writes)
-  expect(read).toMatchObject({ value: 'old', modifiedAt: listedAt })
-})
-
-describe('many keys', () => {
-  const seed = Array.from({ length: 30 }, (_, i) => [`k${i}`, `v${i}`] as [string, string])
-  const keys = seed.map(([k]) => k)
-  const listings = (drive: Drive): number => drive.calls.filter(c => c === 'GET files').length
-
-  it('reads with one listing and several downloads at a time', async () => {
-    const drive = fakeDrive(seed)
-    expect(await clientFor(drive).getItems([...keys, 'absent', 'k0'])).toEqual([...seed.map(([, v]) => v), null, 'v0'])
-    expect(listings(drive)).toBe(1)
-    expect(drive.calls).toHaveLength(31)
-    expect(drive.state.peak).toBeGreaterThan(1)
-    expect(drive.state.peak).toBeLessThanOrEqual(6)
-  })
-
-  it('writes with one listing', async () => {
-    const drive = fakeDrive(seed)
-    await clientFor(drive).setItems(keys.map(k => [k, 'new']))
-    expect(listings(drive)).toBe(1)
-    expect(new Set(valuesOf(drive))).toEqual(new Set(['new']))
-  })
-
-  it('creates new keys without looking each one up again', async () => {
-    const drive = fakeDrive()
-    await clientFor(drive).setItems(seed)
-    expect(listings(drive)).toBe(1)
-    expect(drive.files.size).toBe(30)
-  })
-
-  it('removes with one listing', async () => {
-    const drive = fakeDrive(seed)
-    await clientFor(drive).removeItems(keys)
-    expect(listings(drive)).toBe(1)
-    expect(drive.files.size).toBe(0)
-  })
-
-  it('names the keys that failed and writes the rest', async () => {
-    const drive = fakeDrive([['a', '1'], ['b', '1']])
-    const [, b] = [...drive.files.keys()]
-    drive.state.respond = call => call === `PATCH ${b}` ? drive.reply({}, 400) : null
-
-    const error = await clientFor(drive).setItems([['a', '2'], ['b', '2']])
-      .catch((e: unknown) => e as CloudSyncError)
-    expect((error as CloudSyncError).failures?.map(f => f.key)).toEqual(['b'])
-    expect(valuesOf(drive)).toEqual(['2', '1'])
-  })
-})
-
-describe('responses', () => {
-  it('times out a body that never arrives', async () => {
-    const client = new GoogleDriveClient({
-      getAccessToken: () => 'token',
-      timeoutMs: 20,
-      fetchImpl: (() => Promise.resolve({
-        ok: true, status: 200, headers: new Headers(), json: () => new Promise(() => undefined),
-      })) as unknown as typeof fetch,
-    })
-    await expect(client.getItem('k')).rejects.toMatchObject({ code: ErrorCode.TIMEOUT })
-  })
-
-  it('honours Retry-After on a 403 rate limit', async () => {
-    const drive = fakeDrive()
-    drive.state.respond = () => drive.reply(
-      { error: { errors: [{ reason: 'userRateLimitExceeded' }] } }, 403, { 'Retry-After': '7' }
-    )
-    await expect(clientFor(drive).getItem('k')).rejects.toMatchObject({
-      code: ErrorCode.RATE_LIMITED, retryAfterMs: 7000,
-    })
-  })
-
-  it('an empty token is not a sign-in', async () => {
-    expect(await clientFor(fakeDrive(), { getAccessToken: () => '' }).hasToken()).toBe(false)
-  })
-
-  it('looks the account up once per token', async () => {
-    const drive = fakeDrive()
-    let token = 'one'
-    const client = clientFor(drive, { getAccessToken: () => token })
-    expect(await Promise.all([client.getAccountId(), client.getAccountId()])).toEqual(['alice', 'alice'])
-    expect(drive.calls).toHaveLength(1)
-
-    token = 'two'
-    drive.state.user = 'bob'
-    expect(await client.getAccountId()).toBe('bob')
-  })
-})
-
-describe('change polling', () => {
-  afterEach(() => {
-    __resetConfig()
-    rn.setAppState('active')
-  })
-
-  function watch(drive: Drive) {
-    const provider = createGoogleDriveProvider({
-      getAccessToken: () => 'token', fetchImpl: drive.fetchImpl, changePollIntervalMs: 15,
-    })
-    const events: RemoteChangeEvent[] = []
+  const events: RemoteChangeEvent[] = []
+  /** Listens. The moment it takes puts one whole poll into every interval that passes after it. */
+  const watch = async (): Promise<() => void> => {
     const stop = provider.onRemoteChange!(e => events.push(e))
-    return { provider, stop, keys: () => events.flatMap(e => e.keys) }
+    await wait(10)
+    return stop
   }
+  /** The keys reported, and what was asked of Drive, both since the last time. */
+  const news = (): string[] => events.splice(0).flatMap(e => e.keys)
+  const asked = (): string[] => drives.calls.splice(0).map(c => c.call).sort()
+  return { drives, app, provider, events, watch, news, asked }
+}
 
-  it('reports what another device wrote, and not what this one did', async () => {
-    const drive = fakeDrive([['theirs', '1'], ['mine', '1']])
-    const { provider, stop, keys } = watch(drive)
-    await wait(10)
-    await provider.setItem('mine', '2')
-    await provider.setItem('gone', '1')
-    await provider.removeItem('gone')
-    drive.create('new-elsewhere', '1')
-    await wait(60)
-    stop()
-    expect(new Set(keys())).toEqual(new Set(['new-elsewhere']))
+afterEach(() => {
+  native.setAppState('active')
+  __resetConfig()
+  jest.restoreAllMocks()
+})
+
+it('what other devices write and delete is reported once, and nothing of what this one does', async () => {
+  const { drives, provider, events, watch } = setup()
+  const [known, binned, old] = ['known', 'binned', 'old', 'mine'].map(name => drives.seed('alice', name, '1'))
+  await provider.getItem('known')
+  await watch()
+  // Drive lists a write long before its answer is here. And a removal that failed is none.
+  drives.state.answer = (call, through) => {
+    const answer = call === `DELETE ${old.id}` ? drives.reply({}, 503) : through()
+    return call.startsWith('GET') ? answer : wait(2 * INTERVAL).then(() => answer)
+  }
+  await provider.multiSet!([['mine', '2'], ['made', '1'], ['gone', '1']])
+  await provider.removeItem('gone')
+  await provider.removeItem('old').catch(() => undefined)
+  drives.seed('alice', 'new', '1')
+  drives.put('alice', old.id, 'old', '2')
+  Object.assign(drives.put('alice', binned.id, 'binned', '1'), { trashed: true })
+  // Drive does not say what the name of this one was.
+  drives.remove('alice', known.id)
+  await wait(3 * INTERVAL)
+  expect(events)
+    .toEqual([{ keys: ['new', 'old', 'binned', 'known'], reason: 'serverChange', provider: 'googleDrive' }])
+})
+
+it('a file of the same name from another device is reported, and read from then on', async () => {
+  const { drives, provider, watch, news, asked } = setup()
+  await watch()
+  await provider.setItem('k', 'mine')
+  const mine = drives.fileOf('alice', 'k')
+  const theirs = drives.seed('alice', 'k', 'theirs')
+  // Every file counts its own versions, so this does not make it the one written here.
+  theirs.version = mine.version
+  await pass()
+  expect(news()).toEqual(['k'])
+  expect(await provider.getItem('k')).toBe('theirs')
+
+  // It is not the file in use that goes, so there is no need to look for that again.
+  drives.remove('alice', mine.id)
+  await pass()
+  expect(news()).toEqual(['k'])
+  asked()
+  expect(await provider.multiGet!(['k'])).toEqual(['theirs'])
+  expect(asked()).toEqual([`GET ${theirs.id}`])
+})
+
+it('a file that is being removed here is not reported when Drive lists it before that is done', async () => {
+  const { drives, provider, watch, news } = setup()
+  await watch()
+  await provider.setItem('k', '1')
+  drives.state.before = call => call === 'GET files' ? wait(2 * INTERVAL) : undefined
+  const removal = provider.removeItem('k')
+  await wait(4 * INTERVAL)
+  await removal
+  expect(news()).toEqual([])
+})
+
+it('nothing is lost when only some of the changes arrive', async () => {
+  const { drives, provider, watch, news, asked } = setup()
+  const { id } = drives.seed('alice', 'k', '1')
+  await provider.getItem('k')
+  await watch()
+  drives.remove('alice', id)
+  drives.seed('alice', 'new', '1')
+  drives.state.pageSize = 1
+  let pages = 0
+  drives.state.answer = (_, through) => {
+    pages += 1
+    return pages === 2 ? drives.reply({}, 503) : through()
+  }
+  asked()
+  await pass()
+  expect(news()).toEqual([])
+  await pass()
+  expect(news()).toEqual(['k', 'new'])
+  expect(asked()).toEqual(Array(4).fill('GET changes'))
+})
+
+it('Drive is asked while somebody listens, once at a time', async () => {
+  const { drives, provider, watch, news, asked } = setup()
+  provider.clearCaches!()
+  await pass()
+  expect(asked()).toEqual([])
+  const stopFirst = await watch()
+  const stopLast = provider.onRemoteChange!(() => undefined)
+  // Where to start from is asked at once: what changes before the first poll is news as well.
+  expect(asked()).toEqual(['GET about', 'GET startPageToken'])
+  drives.seed('alice', 'k', '1')
+  drives.state.before = () => wait(2.5 * INTERVAL)
+  await wait(3 * INTERVAL)
+  expect(asked()).toEqual(['GET changes'])
+  await wait(INTERVAL / 2)
+  expect(news()).toEqual(['k'])
+
+  stopFirst()
+  await pass()
+  expect(asked()).toEqual(['GET changes'])
+  // The last one goes while Drive is still to answer.
+  stopLast()
+  await wait(5 * INTERVAL)
+  expect(asked()).toEqual([])
+})
+
+it('nothing is asked in the background, and what happened meanwhile is reported afterwards', async () => {
+  const { drives, watch, news, asked } = setup()
+  await watch()
+  native.setAppState('background')
+  drives.seed('alice', 'k', '1')
+  asked()
+  await wait(3 * INTERVAL)
+  expect(asked()).toEqual([])
+  native.setAppState('active')
+  await pass()
+  expect(news()).toEqual(['k'])
+})
+
+it('nothing is asked with a token that Drive refused, and the app hears of it once', async () => {
+  const onAuthExpired = jest.fn()
+  const { drives, app, watch, news, asked } = setup({ onAuthExpired })
+  app.token = 'revoked'
+  await watch()
+  await wait(5 * INTERVAL)
+  expect(asked()).toEqual(['GET about', 'GET startPageToken'])
+  expect(onAuthExpired).toHaveBeenCalledTimes(1)
+  app.token = 'a1'
+  await pass()
+  drives.seed('alice', 'k', '1')
+  await pass()
+  expect(news()).toEqual(['k'])
+})
+
+it('another user is reported once that is certain, and gets changes of their own', async () => {
+  await each({ 'the first one known at once': false, 'known later': true }, async (late) => {
+    const { drives, app, events, watch, asked } = setup()
+    // Further on than Bob's changes are, so going on from here would leave some out.
+    for (const name of ['x', 'y', 'z']) drives.seed('alice', name, '1')
+    drives.state.namesNobody = late
+    await watch()
+    drives.state.namesNobody = false
+    // The same user with a new token.
+    if (late) app.token = 'a2'
+    if (late) await pass()
+
+    drives.state.namesNobody = true
+    app.token = 'b1'
+    asked()
+    await wait(2 * INTERVAL)
+    expect(asked()).toEqual(['GET about', 'GET about'])
+    expect(events).toEqual([])
+
+    drives.state.namesNobody = false
+    await pass()
+    // Everything on the screen may be the last one's.
+    expect(events).toEqual([{ keys: [], reason: 'accountChange', provider: 'googleDrive' }])
+    drives.seed('bob', 'k', '1')
+    await pass()
+    expect(events.slice(1)).toEqual([{ keys: ['k'], reason: 'serverChange', provider: 'googleDrive' }])
   })
+})
 
-  it('reports a file deleted for good elsewhere, which arrives without its name', async () => {
-    const drive = fakeDrive([['k', '1']])
-    const { provider, stop, keys } = watch(drive)
-    await provider.getItem('k')
-    await wait(10)
-    drive.remove([...drive.files.keys()][0])
-    await wait(60)
-    stop()
-    expect(keys()).toEqual(['k'])
-  })
-
-  it('reports a same-named file another device created, though its version is the same', async () => {
-    const drive = fakeDrive()
-    const client = clientFor(drive)
-    const cursor = await client.getStartPageToken()
-    await client.setItem('k', 'mine')
-    const mine = [...drive.files.values()][0]
-    const theirs = drive.create('k', 'theirs')
-    theirs.version = mine.version
-
-    expect((await client.pollChanges(cursor)).names).toEqual(['k'])
-    expect(await client.getItem('k')).toBe('theirs')
-  })
-
-  it('does not lose a deletion when a later page of changes fails', async () => {
-    const drive = fakeDrive([['k', '1']])
-    const client = clientFor(drive)
-    await client.getItem('k')
-    const id = [...drive.files.keys()][0]
-    let page = 0
-    drive.state.respond = (call) => {
-      if (call !== 'GET changes') return null
-      page += 1
-      if (page === 1) return drive.reply({ changes: [{ fileId: id, removed: true }], nextPageToken: '2' })
-      if (page === 2) return drive.reply({}, 503)
-      return drive.reply({ changes: [{ fileId: id, removed: true }], newStartPageToken: '3' })
+it('cleared caches are a new start for those who listen, also during a poll', async () => {
+  const { drives, app, provider, watch, news, asked } = setup()
+  /** The app does so while this call is on its way, for the user of the next token. */
+  const clearDuring = (during: string, token: string): void => {
+    drives.state.before = (call) => {
+      if (call !== during) return
+      drives.state.before = null
+      app.token = token
+      provider.clearCaches!()
     }
-    await expect(client.pollChanges('1')).rejects.toMatchObject({ code: ErrorCode.RATE_LIMITED })
-    expect(await client.pollChanges('1')).toEqual({ names: ['k'], nextToken: '3' })
-  })
+  }
+  drives.seed('alice', 'k', 'old')
+  await provider.getItem('k')
+  clearDuring('GET startPageToken', 'a1')
+  await watch()
+  expect(asked().filter(call => call === 'GET startPageToken')).toHaveLength(2)
+  drives.seed('alice', 'k', 'new')
+  expect(await provider.getItem('k')).toBe('new')
 
-  it('takes a new cursor at once when caches are cleared during a poll', async () => {
-    const drive = fakeDrive()
-    const provider = createGoogleDriveProvider({
-      getAccessToken: () => 'token', fetchImpl: drive.fetchImpl, changePollIntervalMs: 60_000,
-    })
-    const stop = provider.onRemoteChange!(() => undefined)
-    provider.clearCaches!()
-    await wait(30)
-    stop()
-    expect(drive.calls.filter(c => c === 'GET startPageToken')).toHaveLength(2)
-  })
+  // What was on its way is not for the next user, and neither is the place it has got to. Bob is further on.
+  for (const name of ['x', 'y', 'z']) drives.seed('bob', name, '1')
+  clearDuring('GET changes', 'b1')
+  await pass()
+  drives.seed('bob', 'b', '1')
+  await pass()
+  expect(news()).toEqual(['b'])
+})
 
-  it('makes no requests in the background', async () => {
-    const drive = fakeDrive()
-    const { stop } = watch(drive)
-    await wait(30)
-    rn.setAppState('background')
-    await wait(10)
-    const before = drive.calls.length
-    await wait(60)
-    stop()
-    expect(drive.calls.length).toBe(before)
-  })
+it('a listener may be there before the app is configured, and stays when that is done anew', async () => {
+  expect(await googleDrive.getAccountStatus()).toBe('noAccount')
+  expect(await googleDrive.getAccountId!()).toBeNull()
+  const news: string[][] = []
+  const stop = googleDrive.onRemoteChange!(e => news.push(e.keys))
+  googleDrive.clearCaches!()
+  await wait(31_000)
 
-  it('a listener added before configuration starts working after it', async () => {
-    jest.useFakeTimers()
-    try {
-      const drive = fakeDrive()
-      const events: RemoteChangeEvent[] = []
-      const stop = googleDrive.onRemoteChange!(e => events.push(e))
-      configureGoogleDrive({ getAccessToken: () => 'token', fetchImpl: drive.fetchImpl })
-      await jest.advanceTimersByTimeAsync(31_000)
-      drive.create('k', '1')
-      await jest.advanceTimersByTimeAsync(31_000)
-      stop()
-      expect(events.map(e => e.keys)).toEqual([['k']])
-    }
-    finally {
-      jest.useRealTimers()
-    }
+  const drives = fakeDrives({ a1: 'alice', b1: 'bob' })
+  const configure = (token: string): void =>
+    configureGoogleDrive({ getAccessToken: () => token, fetchImpl: drives.fetchImpl })
+  configure('a1')
+  // Every 30 seconds, unless the app says otherwise.
+  await wait(30_000)
+  drives.seed('alice', 'k', '1')
+  await wait(28_000)
+  expect(news).toEqual([])
+  await wait(2_000)
+  expect(news).toEqual([['k']])
+
+  configure('b1')
+  await wait(30_000)
+  drives.seed('bob', 'b', '1')
+  await wait(30_000)
+  expect(news).toEqual([['k'], ['b']])
+  stop()
+})
+
+it('a listener that throws does not keep the others from hearing of it', async () => {
+  const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+  const failure = new Error('in the app')
+  const { drives, provider, watch, news } = setup()
+  provider.onRemoteChange!(() => {
+    throw failure
   })
+  await watch()
+  drives.seed('alice', 'k', '1')
+  await pass()
+  expect(news()).toEqual(['k'])
+  expect(logged.mock.calls).toEqual([['[RNCloudSync] An onRemoteChange listener threw.', failure]])
 })

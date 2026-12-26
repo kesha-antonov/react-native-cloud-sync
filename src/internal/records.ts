@@ -36,3 +36,22 @@ export function clampRetryAfterMs(ms: number | undefined): number | undefined {
   if (ms == null || !Number.isFinite(ms)) return undefined
   return Math.min(Math.max(ms, 0), MAX_RETRY_AFTER_MS)
 }
+
+/**
+ * A copy of a network failure that is safe to keep as an error's `cause`: its
+ * name and its message, with every secret cut out, in both the form it is typed
+ * in and the form it has inside a URL.
+ *
+ * The original is not kept. React Native's `fetch` rejects with a bare
+ * `TypeError`, but another implementation may hang the request on its error,
+ * and that request carries the token.
+ */
+export function withoutSecrets(e: unknown, secrets: string[]): Error {
+  let message = e instanceof Error ? e.message : String(e)
+  for (const secret of secrets)
+    for (const form of [encodeURIComponent(secret), secret])
+      if (form.length > 0) message = message.split(form).join('[redacted]')
+  const copy = new Error(message)
+  if (e instanceof Error) copy.name = e.name
+  return copy
+}

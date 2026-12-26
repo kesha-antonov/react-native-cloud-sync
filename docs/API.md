@@ -12,8 +12,8 @@ Every provider implements [`CloudProvider`](#the-provider-contract). `getItem` r
 | `icloudKVSync()` | flush pending KV changes | [same](providers/icloud-kv.md#sync-does-not-mean-stored) |
 | `cloudKit` | CloudKit private database | [CloudKit](providers/cloudkit.md) |
 | `cloudKitZones` | `create`, `list`, `remove` (native only) | [zones](providers/cloudkit.md#custom-zones) |
-| `cloudKitAssets` | `save`, `fetch`, `cancel`, `onProgress` (native only) | [assets](providers/cloudkit.md#assets) |
-| `cloudKitBackup` | `save`, `restore`, `cancel`: one blob, scoped progress (native only) | [backup/restore helper](providers/cloudkit.md#backuprestore-helper) |
+| `cloudKitAssets` | `save`, `fetch`, `remove`, `cancel`, `onProgress` | [assets](providers/cloudkit.md#assets) |
+| `cloudKitBackup` | `save`, `restore`, `remove`, `cancel`: one blob, scoped progress | [backup/restore helper](providers/cloudkit.md#backuprestore-helper) |
 | `googleDrive` | Drive `appDataFolder` | [Google Drive](providers/google-drive.md) |
 | `googleDriveFiles` | `save`, `fetch`: resumable, chunked, needs a file adapter | [large files](providers/google-drive.md#large-files) |
 | `createMemoryProvider` | in-memory + fault injection | [Testing](testing.md) |
@@ -40,11 +40,20 @@ save(options: {
 fetch(options: {
   recordName: string
   fieldName: string
+  recordType?: string        // what save was given; checked over REST only
   zoneName?: string | null
   destinationUri?: string    // where it lands; defaults to a temporary path
 }): Promise<string | null>   // local path, or null if absent
 
+remove(options: {
+  recordName: string
+  recordType?: string        // what save was given
+  zoneName?: string | null
+}): Promise<void>            // the record with everything on it; absent is not an error
+
 cancel(options: { recordName: string, fieldName: string }): Promise<boolean>
+// rejects the running save/fetch, and a save that waits for its turn, with ERR_CANCELLED;
+// true if there was one. Over REST only a save that waits
 
 onProgress(cb: (e: AssetProgressEvent) => void): Unsubscribe
 ```
@@ -56,6 +65,9 @@ save(fileUri: string, options?: BackupOptions): Promise<void>
 
 restore(options?: BackupOptions): Promise<string | null>
 // local path, or null if nothing was ever saved
+
+remove(options?: { recordName?: string, fieldName?: string, zoneName?: string | null }): Promise<void>
+// cancels a running save of it, then deletes the backup
 
 cancel(options?: { recordName?: string, fieldName?: string }): Promise<boolean>
 // rejects the running save/restore with ERR_CANCELLED; true if there was one
@@ -143,6 +155,7 @@ interface DocumentEntry {
   sizeBytes: number
   isDownloaded: boolean      // false when it exists in the account but not on this device
   isDownloading: boolean
+  isDirectory?: boolean      // true for a folder, which remove refuses
 }
 
 interface DocumentFetchOptions {
@@ -170,7 +183,7 @@ isCloudKitConfigured(): boolean
 configureGoogleDrive(config: GoogleDriveConfig): void
 isGoogleDriveConfigured(): boolean
 
-configureGoogleDriveFiles(adapter: GoogleDriveFileAdapter): void
+configureGoogleDriveFiles(adapter: GoogleDriveByteAdapter | GoogleDriveFileAdapter): void
 isGoogleDriveFilesConfigured(): boolean
 ```
 
@@ -181,22 +194,32 @@ interface CloudKitRestConfig {
   environment: 'development' | 'production'
   getAuthToken: () => Promise<string | null> | string | null
   onAuthTokenChanged?: (token: string) => Promise<void> | void   // save it: each token works once
-  onAuthExpired?: () => Promise<void> | void
+  onAuthExpired?: () => Promise<void> | void                     // once per refused token
+  getAccountId?: () => Promise<string | null> | string | null    // used instead of asking CloudKit
   fetchImpl?: typeof fetch                // overridable for tests
 }
 
 interface GoogleDriveConfig {
   getAccessToken: () => Promise<string | null> | string | null
-  onAuthExpired?: () => Promise<void> | void
+  onAuthExpired?: () => Promise<void> | void                     // once per refused token
+  getAccountId?: () => Promise<string | null> | string | null    // used instead of asking Drive
   fetchImpl?: typeof fetch
   chunkBytes?: number                     // googleDriveFiles chunk size, default 8 MiB
   sessionStore?: GoogleDriveSessionStore  // persists an upload session across a process restart
 }
 
+interface GoogleDriveByteAdapter {
+  statSize: (uri: string) => Promise<number>       // rejects when the file is not there
+  readBytes: (uri: string, position: number, length: number) => Promise<Uint8Array>
+  writeBytes: (uri: string, bytes: Uint8Array) => Promise<void>                   // creates/overwrites
+  appendBytes: (uri: string, bytes: Uint8Array) => Promise<void>
+}
+
+// The same for a filesystem library that takes and gives base64
 interface GoogleDriveFileAdapter {
   statSize: (uri: string) => Promise<number>
-  readChunk: (uri: string, position: number, length: number) => Promise<string>   // base64
-  writeChunk: (uri: string, base64: string) => Promise<void>                      // creates/overwrites
+  readChunk: (uri: string, position: number, length: number) => Promise<string>
+  writeChunk: (uri: string, base64: string) => Promise<void>
   appendChunk: (uri: string, base64: string) => Promise<void>
 }
 
@@ -217,8 +240,10 @@ interface GoogleDriveUploadSession {
 
 More options:
 
-- Both REST configs: `timeoutMs` (defaults under [Timeouts](#timeouts)).
-- `GoogleDriveConfig.changePollIntervalMs`: poll interval for `onRemoteChange`, default 30000.
+- Both REST configs: `timeoutMs` (defaults under [Timeouts](#timeouts)), for a request and for the functions of yours the client calls: `getAuthToken`, `getAccessToken`, `getAccountId`, `onAuthTokenChanged`, `onAuthExpired`, `sessionStore`. A sign-in sheet that `onAuthExpired` opens may take longer. The request that was refused just doesn't wait for it any more
+- Both REST configs: `getAccountId`, any id that stays the same for one account and differs for another, or `null` when nobody is signed in. Without it the client asks its service who the token belongs to, once per sign-in, which needs the network. With it the id is there offline too ([CloudKit](providers/cloudkit.md#who-is-signed-in), [Drive](providers/google-drive.md#who-is-signed-in))
+- `changePollIntervalMs` of `createGoogleDriveProvider`: poll interval for `onRemoteChange`, default 30000
+- `GoogleDriveConfig.maxValueBytes`: the largest value the key-value calls fetch, default 64 MiB. A larger file rejects with `ERR_PAYLOAD_TOO_LARGE` instead of filling the memory; read it with `googleDriveFiles`
 - `GoogleDriveConfig.onDuplicateName`: when two offline devices create the same key and Drive holds two files. `'newest'` (default) picks by modification time; `'error'` raises `ERR_CONFLICT`.
 - `sessionStore`: lets a `googleDriveFiles.save()` upload resume after the process dies mid-transfer. See [large files](providers/google-drive.md#large-files).
 
@@ -273,7 +298,7 @@ interface CloudStoreOptions {
   tiering?: TieringConfig | 'auto' | 'off'
   outbox?: boolean                        // default true
   outboxMaxEntries?: number               // default 1000
-  outboxMaxAttempts?: number              // default 12
+  outboxMaxAttempts?: number              // default: no limit
   outboxMaxAgeMs?: number                 // default 7 days
   autoFlush?: boolean | AutoFlushConfig   // default off
   availabilityTtlMs?: number              // default 3000
@@ -286,7 +311,7 @@ interface CloudStoreOptions {
 
 interface ResolveFn {
   (candidates: ResolveCandidate[]): string | null
-  usesModifiedAt?: boolean                // false keeps multiGet one request per provider
+  usesModifiedAt?: boolean                // false saves the request for server timestamps
 }
 
 interface ResolveCandidate {
@@ -328,9 +353,11 @@ interface CloudStore {
 
 ### Batch operations
 
-- `multiGet`/`multiSet`/`multiRemove` batch **per provider** where the backend can: 200 keys are one CloudKit request. Drive has no batch endpoint for content, so it sends one request per value, a few at a time, after one listing per 50 keys. Keys that fail are listed in the error's `failures`; the others go through.
+- `multiGet`/`multiSet`/`multiRemove` batch **per provider** where the backend can: 200 keys are one CloudKit request. Drive has no batch endpoint for content, so it sends one request per value, a few at a time, after one listing per 50 keys. Keys that fail are listed in the error's [`failures`](errors.md#batches); the others go through
+- A read lists the keys no provider could answer for in `failures` as well, and rejects: `null` would say that they don't exist
 - With `resolve` set, `multiGet`, `getAllItems` and `useCloudItems` resolve each key as `getItem` does, with server timestamps and read repair. Timestamps come from the provider's `multiGetWithMeta`, else one `getItemWithMeta` per key, else plain `multiGet`. A resolver with `usesModifiedAt: false` skips them (one request per provider). Built-in resolvers set the flag; a custom resolver that leaves it undefined is assumed to read `modifiedAt`.
 - `multiGet` results are positional; a missing key is `[key, null]`, not omitted.
+- Single calls made at the same time, or while earlier ones are on their way, are [gathered on CloudKit](providers/cloudkit.md#batching), and so are file lookups on Drive
 - `clear()` enumerates with `getAllKeys()` first, so it can't miss a key, and rejects if a provider could not list.
 - `getAllItems()` is `getAllKeys()` plus `multiGet()` as one object, for debug screens and exports.
 
@@ -347,12 +374,12 @@ interface MigrateOptions {
 
 interface MigrateResult {
   copied: string[]
-  skipped: string[]                       // present at the source but holding nothing
+  skipped: string[]                       // nothing to copy: no value at the source, or another one saved elsewhere
   failed: { key: string, error: CloudSyncError }[]
 }
 ```
 
-A copy, not a move: the source is left intact. By default a bad key doesn't abort the rest; failures come back in `failed`. Values move verbatim, without `codec` (both ends share it).
+A copy, not a move: the source is left intact. By default a bad key doesn't abort the rest; failures come back in `failed`. Values move verbatim, without `codec` (both ends share it). It rejects as a whole when the source can't be listed, or while [`outboxStorage` can't be read](store.md#making-it-durable).
 
 ### The outbox
 
@@ -376,7 +403,9 @@ type DropReason =
 
 `flushOutbox()` is re-entrant: a second call joins the one in flight, and entries added mid-flush are kept.
 
-The queue is bounded by `outboxMaxEntries`, `outboxMaxAttempts` and `outboxMaxAgeMs`. Abandoned entries are reported through `onDropped` and `FlushResult.dropped`. `discardPendingWrites` lets the user give up on entries from a "pending sync" UI.
+Reads, listings, hooks and `migrate()` [count what is queued](store.md#read-fallthrough) as if it had been sent. A resolver gets it as a [candidate](store.md#read-repair) of its own.
+
+The queue is bounded by `outboxMaxEntries` and `outboxMaxAgeMs`, and by `outboxMaxAttempts` if you set it. Abandoned entries are reported through `onDropped` and `FlushResult.dropped`. `discardPendingWrites` lets the user give up on entries from a "pending sync" UI. Neither it nor `pendingWrites` gets to what [another user](store.md#surfacing-it) has queued.
 
 ### Automatic flushing
 
@@ -398,7 +427,7 @@ interface ValueCodec {
 }
 ```
 
-Applies to values only, never keys. Bring your own cipher and key management; none ships. Encoding runs before tiering, so an inflating codec shrinks your effective `kvMaxBytes`. Decoding runs before resolvers, so they compare plaintext. Guide: [Encryption](encryption.md).
+Anything but a string from either is an error. Applies to values only, never keys. Bring your own cipher and key management; none ships. Encoding runs before tiering, so an inflating codec shrinks your effective `kvMaxBytes`. Decoding runs before resolvers, so they compare plaintext. Guide: [Encryption](encryption.md).
 
 ### Key validation
 
@@ -407,7 +436,7 @@ checkKey(key: string, providers: ProviderName[]): KeyRule | null
 sanitizeKey(raw: string, maxBytes?: number): string
 ```
 
-A key must work as an `NSUbiquitousKeyValueStore` key, a CloudKit `recordName` and a Drive filename at once. The store checks before the request and rejects with `ERR_INVALID_KEY`, instead of a later `BAD_REQUEST`/`ERR_CONTAINER_MISCONFIGURED`.
+A key must work as an `NSUbiquitousKeyValueStore` key, a CloudKit `recordName` and a Drive filename at once. The store checks before the request and rejects with `ERR_INVALID_KEY`, instead of a later `BAD_REQUEST`/`ERR_CONTAINER_MISCONFIGURED`. A value that is not a string is refused the same way, before anything is sent.
 
 | Rule | Applies when |
 |---|---|
@@ -420,28 +449,29 @@ A key must work as an `NSUbiquitousKeyValueStore` key, a CloudKit `recordName` a
 So `auth/anonymousUserId/v1` is fine with `icloudKV` alone but rejected once `cloudKit` joins.
 
 - `checkKey` returns `null` when the key is fine, or `{ reason, provider }` naming the broken rule.
-- `sanitizeKey` turns any string into a legal key. A legal key that fits `maxBytes` (default 64) is returned unchanged. Others are cleaned, truncated and suffixed with `--` plus a 14-character hash of the original, so distinct inputs stay distinct (`"a b"` vs `"a-b"`). `maxBytes` below 16 throws a `RangeError`.
+- `sanitizeKey` turns any string into a legal key. A legal key that fits `maxBytes` (default 64) is returned unchanged. Others are cleaned, truncated and suffixed with `--` plus 20 characters of the original's SHA-256, so distinct inputs stay distinct (`"a b"` vs `"a-b"`), also when somebody else picks them. `maxBytes` below 22 throws a `RangeError`
 - `validateKeys: false` skips the check.
 
 ### Timeouts
 
-`timeoutMs` bounds a single provider operation, including `isAvailable()`; neither `fetch` nor CloudKit has a timeout of its own. It raises retryable `ERR_TIMEOUT`, so with the outbox on a hung write is queued, not lost.
+`timeoutMs` bounds a single call to one provider, including `isAvailable()`. It raises retryable `ERR_TIMEOUT`, so with the outbox on, a write that timed out is queued, not lost.
 
-The REST clients have separate defaults: 30s for CloudKit, 60s for Drive (one request can be an 8 MiB chunk). Set them through `configureCloudKit` / `configureGoogleDrive`.
+Without it the limits of the providers apply: 2 minutes for a native CloudKit operation, 30 s for a CloudKit request over REST and 60 s for one to Drive (it can be an 8 MiB chunk). Set the last two through `configureCloudKit` / `configureGoogleDrive`. With `0` or `Infinity` there is no limit. The bytes of a CloudKit asset over REST may take as long as they need, but nothing moving for that long ends the transfer.
 
 ### Events
 
 `onRemoteChange`/`onAccountChange` merge every configured provider's events, so you subscribe once.
 
-On `identityChanged: true` the store drops memoised availability, calls every provider's `clearCaches()` and **abandons the outbox**, so the old user's data is not written into the new account. Entries also remember their account where the provider has `getAccountId`, which catches a switch made while the app was closed.
+On `identityChanged: true` the store drops memoised availability, calls the provider's `clearCaches()` and sends that provider nothing more that was made by the user before: a call that is running rejects with `ERR_CANCELLED`, unless it is a write that another provider has taken, and queued writes are dropped as `accountChanged`. Queued writes remember their account where the provider names it, which also catches a switch made while the app was closed. [Account switches](store.md#account-switches) says which providers can, and what happens to a write while they can't.
 
-`dispose()` releases provider subscriptions and stops auto-flush.
+`dispose()` releases provider subscriptions, stops auto-flush and forgets the listeners. The store still works afterwards.
 
 ### Other options
 
 - `writeMode`: `failover` (default) writes to the first available provider, `mirror` to all of them.
 - `resolve`: without it, `getItem` takes the first non-null value in provider order, which goes stale once Apple and non-Apple devices both write. With it, every provider is read, your resolver picks the winner, and disagreeing providers are repaired unless `repairOnRead` is false. See [two-way sync](store.md#two-way-sync-across-a-mixed-fleet).
-- `outboxStorage`: must be **synchronous** (it runs on the write path), so use MMKV rather than an async store. The default is in-memory and lost on restart. See [the outbox](store.md#making-it-durable).
+- `outbox`: with `false`, a write that fails rejects and nobody tries again. `flushOutbox()` still sends what an earlier version of the app has queued
+- `outboxStorage`: must be **synchronous** (it runs on the write path), so use MMKV rather than an async store. The default is in-memory and lost on restart. One per store, or a prefix of its own. See [the outbox](store.md#making-it-durable), also for what is stored, and for a storage that is locked when the app starts
 
 ## Tiering
 
@@ -469,7 +499,7 @@ resolveFirstOf(...resolvers: ResolveFn[]): ResolveFn
 | Resolver | Picks |
 |---|---|
 | `resolveByTimestamp` | Newest by a numeric or ISO timestamp field in the JSON value. Datable beats undatable; ties keep the earlier provider; nothing datable falls back to provider order |
-| `resolveByModifiedAt` | Newest by **server** modification time (CloudKit `modified.timestamp`, Drive `modifiedTime`), so it works on plain strings. `icloudKV` has no per-key timestamp and always loses to a dated candidate; with nothing dated, `fallback` decides (default: preference order) |
+| `resolveByModifiedAt` | Newest by **server** modification time (CloudKit `modified.timestamp`, Drive `modifiedTime`), so it works on plain strings. `icloudKV` has no per-key timestamp and always loses to a dated candidate; with nothing dated, `fallback` decides (default: preference order). [Read repair](store.md#read-repair) waits until every provider has answered |
 | `resolveByUnion` | Merges JSON arrays, deduplicated, in order of first appearance (`key` dedupes objects). For sets like favorite ids. Deletions don't propagate; non-array candidates are dropped, falling back to preference order if none qualify |
 | `resolveFirstOf` | First non-null answer from the resolvers in turn |
 
@@ -490,8 +520,11 @@ class CloudSyncError extends Error {
   readonly serverValue?: string | null
   readonly provider?: string
   readonly serverErrorCode?: string
+  readonly failures?: BatchFailure[]      // the keys of a batch that failed
   readonly cause?: unknown
 }
+
+interface BatchFailure { key: string, error: CloudSyncError }
 
 isCloudSyncError(e: unknown): e is CloudSyncError
 isRetryable(e: unknown): boolean
@@ -520,7 +553,7 @@ bytesToBase64(bytes: Uint8Array): string
 base64ToBytes(base64: string): Uint8Array
 ```
 
-Connects `GoogleDriveFileAdapter`'s base64 contract to byte-oriented filesystem APIs. No dependencies, Hermes-safe (unlike `Buffer` or `atob`/`btoa`). `base64ToBytes` ignores whitespace and throws a `TypeError` on invalid input. See [the adapter](providers/google-drive.md#large-files).
+For binary data that has to be a string, such as a value under a key. No dependencies, Hermes-safe (unlike `Buffer` or `atob`/`btoa`). `base64ToBytes` ignores whitespace and throws a `TypeError` on invalid input. See [the adapter](providers/google-drive.md#large-files).
 
 ## Types
 
@@ -533,7 +566,7 @@ type ChangeReason =
   | 'serverChange' | 'initialSync' | 'quotaViolation'
   | 'accountChange' | 'unknown'
 
-type BuiltInProviderName = 'icloudKV' | 'cloudKit' | 'googleDrive' | 'memory'
+type BuiltInProviderName = 'icloudKV' | 'cloudKit' | 'cloudKitEncrypted' | 'googleDrive' | 'memory'
 type ProviderName = BuiltInProviderName | (string & {})
 
 type WriteMode = 'failover' | 'mirror'
@@ -541,7 +574,7 @@ type WriteMode = 'failover' | 'mirror'
 interface RemoteChangeEvent { keys: string[], reason: ChangeReason, provider: ProviderName }
 interface AccountChangeEvent { status: AccountStatus, identityChanged: boolean, provider: ProviderName }
 interface AssetProgressEvent { recordName: string, fieldName: string, bytesTransferred: number, bytesTotal: number }
-interface OutboxEntry { key: string, value: string | null, provider: ProviderName, attempts: number, nextAttemptAt: number, enqueuedAt: number, lastErrorCode?: string, accountId?: string }
+interface OutboxEntry { key: string, value: string | null, provider: ProviderName, attempts: number, nextAttemptAt: number, enqueuedAt: number, lastErrorCode?: string, accountId?: string, sessionOnly?: boolean, afterRemoval?: boolean }
 
 interface ItemWithMeta { value: string, modifiedAt?: number }
 interface QuotaInfo { usedBytes?: number, totalBytes?: number, provider: ProviderName }
@@ -552,6 +585,7 @@ type Unsubscribe = () => void
 - `ProviderName` is an **open** union: custom names like `'dropbox'` need no cast, built-ins still autocomplete. `BuiltInProviderName` is the closed set.
 - `ItemWithMeta` is returned by the optional `getItemWithMeta` / `multiGetWithMeta` and feeds `ResolveCandidate.modifiedAt`.
 - `QuotaInfo.totalBytes` absent means unlimited or unreported, not zero.
+- `OutboxEntry.sessionOnly` marks a removal that is lost on restart, as the provider can't name its account. `afterRemoval` marks a value that took the place of a queued removal: if the value is given up on, the removal stays
 
 `AbortLike` is the abort-signal shape the cancellable APIs accept:
 
@@ -583,7 +617,9 @@ interface CloudProvider {
   multiGetWithMeta?: (keys: string[]) => Promise<(ItemWithMeta | null)[]>
   multiSet?: (entries: [string, string][]) => Promise<void>
   multiRemove?: (keys: string[]) => Promise<void>
+  requestPerKey?: boolean
   getAccountId?: () => Promise<string | null>
+  forCurrentAccount?: () => CloudProvider
   getQuota?: () => Promise<QuotaInfo | null>
   clearCaches?: () => void
   onRemoteChange?: (l: (e: RemoteChangeEvent) => void) => Unsubscribe
@@ -592,10 +628,15 @@ interface CloudProvider {
 ```
 
 - Every optional method has a fallback; a minimal provider implements the six required ones.
-- Implement `multiGet`/`multiSet`/`multiRemove` only if your backend really batches. When some keys fail, reject with a `CloudSyncError` whose `failures` lists them, and the store treats the rest as done.
-- `getAccountId` returns a stable opaque id of the signed-in account, or null when unknown. The outbox uses it to drop writes made under another account.
+- Implement `multiGet`/`multiSet`/`multiRemove` only if your backend really batches. Without them the store sends the keys itself, a few at a time. When some keys fail, reject with a `CloudSyncError` whose `failures` lists them. The store treats the other keys of a write as done, and asks for the other keys of a read again. Without `failures` the whole call counts as failed
+- Set `requestPerKey` if `multiSet` and `multiRemove` still take a request for every key, as they do on Drive. The store then sends its queue in smaller steps, so that less is sent twice if the app is closed meanwhile, and repairs three keys at a time. A provider without the two is treated that way in any case
+- Every promise has to settle. The store waits for a call for as long as its `timeoutMs` says, and without one for good
+- `getAccountId` returns a stable opaque id of the signed-in account, or null when nobody is signed in or it can't tell right now. The outbox uses it to drop writes made under another account. A provider without it, or one that reports account changes and has only ever answered null, has its queued removals kept in memory only, and its queue emptied only by an `identityChanged` event
+- An `onAccountChange` or `onRemoteChange` that throws when the store subscribes counts as missing. `onError` hears of it
+- `forCurrentAccount` is for a provider with `getAccountId` but without `onAccountChange`. It returns the same provider kept to the user signed in at that moment: once somebody else is, its calls reject with `ERR_CANCELLED` instead of reaching the new user's data. The store takes one when an operation begins and sends all of it through that. Without it, a write that waits for its turn goes to whoever is signed in by then. Its `getAccountId` goes on naming the user it was made for: it rejects with a retryable error while it can't find out who that is, for example offline, with `ERR_CANCELLED` if somebody else was just signing in, so that it is of neither of the two, and answers null only when it never will
 - `multiGetWithMeta` serves a resolving `multiGet` whose resolver reads `modifiedAt`. `cloudKit` and `cloudKitEncrypted` implement it, and so does `googleDrive` (one listing per 50 keys plus one download per key).
-- `clearCaches` is called on an identity change: anything memoised belongs to the previous account.
+- `clearCaches` is called when another user is signed in: anything memoised belongs to the previous account
+- Of several writes to one key, the last one asked for has to stay. The store waits for one write to a key before it sends the next. A provider of your own that is also called directly has to see to that itself; the ones here do
 
 ## React hooks
 
@@ -654,7 +695,7 @@ interface UseCloudCollectionResult<T> extends UseCloudItemsResult<T> {
 
 - `useCloudItem` writes optimistically and doesn't revert on error (the outbox still delivers). A failed read keeps the last known value.
 - `useCloudItems` reads a list of keys with one batched `multiGet`, resolving like `getItem` when the store has `resolve`. `useCloudCollection` adds the live list of keys starting with `prefix`.
-- `useAccountStatus`'s `identityChanged` is **latched**: it stays true once a different identity has signed in.
+- `useAccountStatus`'s `identityChanged` is **latched**: it stays true once a different identity has signed in, for as long as the component is mounted
 
 ## Diagnostics
 
