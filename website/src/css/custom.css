@@ -34,6 +34,14 @@
   vertical-align: middle;
 }
 
+/* On a phone a wide table scrolls by itself and does not stretch the page. */
+@media (max-width: 996px) {
+  .markdown table {
+    display: block;
+    overflow-x: auto;
+  }
+}
+
 /* Footnote markers in the comparison table. */
 .footnotes {
   font-size: 0.88rem;

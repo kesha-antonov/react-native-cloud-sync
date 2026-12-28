@@ -1,10 +1,11 @@
 // @ts-check
 const { themes } = require('prism-react-renderer')
 const { execFileSync } = require('node:child_process')
+const seo = require('./plugins/seo.js')
 
 const REPO = 'https://github.com/kesha-antonov/react-native-cloud-sync'
 const SITE = 'https://kesha-antonov.com/react-native-cloud-sync'
-const TAGLINE = 'iCloud key-value store, CloudKit, iCloud Drive and Google Drive behind one API - iOS, Android and web'
+const TAGLINE = 'Save app data to iCloud and Google Drive from React Native and Expo, with one API for iOS, Android and web'
 
 // Describes the library to search engines on every page.
 const structuredData = {
@@ -64,7 +65,7 @@ const config = {
   organizationName: 'kesha-antonov',
   projectName: 'react-native-cloud-sync',
   trailingSlash: false,
-  plugins: ['./plugins/slashless-root.js'],
+  plugins: ['./plugins/slashless-root.js', './plugins/seo.js'],
 
   onBrokenLinks: 'throw',
   // A link to a heading that no longer exists lands the reader at the top of
@@ -72,6 +73,7 @@ const config = {
   // which nobody reads in build output.
   onBrokenAnchors: 'throw',
   markdown: {
+    parseFrontMatter: seo.parseFrontMatter,
     hooks: {
       onBrokenMarkdownLinks: 'warn',
     },
@@ -135,6 +137,7 @@ const config = {
             items: [
               { label: 'Installation', to: '/installation' },
               { label: 'Choosing a provider', to: '/choosing-a-provider' },
+              { label: 'Save app data', to: '/guides/save-data-to-icloud-and-google-drive' },
               { label: 'Recipes', to: '/recipes' },
               { label: 'API', to: '/api' },
               { label: 'Platform Notes', to: '/platform-notes' },

@@ -57,7 +57,7 @@ Off Apple platforms, `getAccountStatus()` resolves `couldNotDetermine` instead o
 ## Reacting to other devices
 
 ```ts
-const unsubscribe = icloudKV.onRemoteChange(({ keys, reason }) => {
+const unsubscribe = icloudKV.onRemoteChange?.(({ keys, reason }) => {
   // reason: serverChange | initialSync | quotaViolation | accountChange
   reload(keys)
 })
@@ -68,7 +68,7 @@ Handle `quotaViolation`: the 1 MB budget is full and writes are being dropped.
 ## Reacting to an Apple ID switch
 
 ```ts
-icloudKV.onAccountChange(({ status, identityChanged }) => {
+icloudKV.onAccountChange?.(({ status, identityChanged }) => {
   // A DIFFERENT Apple ID is now signed in, so anything cached for the previous
   // user is now wrong.
   if (identityChanged)

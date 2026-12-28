@@ -271,7 +271,7 @@ See [Error handling](../errors.md).
 Drive's webhooks need a public HTTPS endpoint, so a mobile client cannot subscribe. `onRemoteChange` polls Drive's change cursor instead:
 
 ```ts
-const off = googleDrive.onRemoteChange(({ keys }) => reload(keys))
+const off = googleDrive.onRemoteChange?.(({ keys }) => reload(keys))
 ```
 
 - Polling runs only while there are subscribers. The default interval is 30s (`changePollIntervalMs` on `createGoogleDriveProvider`); an empty poll is one request.

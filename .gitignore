@@ -26,3 +26,6 @@ DerivedData/
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Written and removed by scripts/check-doc-samples.mjs
+example/doc-samples/

@@ -346,7 +346,7 @@ Requires `outboxStorage`; otherwise the queue is in memory and empties on restar
 ## Handle an Apple ID switch
 
 ```ts
-icloudKV.onAccountChange(({ identityChanged }) => {
+icloudKV.onAccountChange?.(({ identityChanged }) => {
   if (!identityChanged) return
 
   // A different person is signed in. Anything derived from the previous

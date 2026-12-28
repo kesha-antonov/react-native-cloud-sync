@@ -57,11 +57,11 @@ export const PAGES = [
     slug: '/',
     category: 'Getting started',
     title: 'React Native Cloud Sync',
-    searchTitle: 'iCloud and Google Drive sync - React Native Cloud Sync',
+    searchTitle: 'React Native iCloud and Google Drive Sync for App Data',
     sidebarLabel: 'Introduction',
     description:
-      'iCloud key-value store, CloudKit, iCloud Drive and Google Drive behind one API for React Native and Expo - '
-      + 'on iOS, Android and the web, on both architectures.',
+      'Save app data to iCloud and Google Drive from React Native and Expo: key-value store, CloudKit, '
+      + 'iCloud Drive and Drive behind one API on iOS, Android and web.',
     sections: ['✨ Features', '💡 Why?', '📚 Upstream documentation'],
     // The animated sync scene (src/components/SyncDemo). Site only: on GitHub
     // and npm the README shows a recorded GIF of it instead.
@@ -71,6 +71,7 @@ export const PAGES = [
     id: 'comparison',
     category: 'Getting started',
     title: 'Comparison with other libraries',
+    searchTitle: 'React Native iCloud and Google Drive Libraries Compared',
     sidebarLabel: 'Comparison',
     description:
       'Compared with react-native-cloud-storage, react-native-icloud-kit, expo-cloudkit and '
@@ -81,19 +82,34 @@ export const PAGES = [
     id: 'installation',
     category: 'Getting started',
     title: 'Installation',
+    searchTitle: 'Install React Native Cloud Sync: iCloud in Expo and Bare RN',
     sidebarLabel: 'Installation',
-    description: 'Install and configure the library in an Expo or bare React Native project.',
+    description:
+      'Install react-native-cloud-sync in Expo with the config plugin, or in a bare React Native project: '
+      + 'the iCloud entitlements, the container and the requirements.',
     sections: ['📋 Requirements', '📦 Installation'],
   },
   {
     id: 'choosing-a-provider',
     category: 'Getting started',
     title: 'Choosing a provider',
+    searchTitle: 'iCloud, CloudKit or Google Drive for a React Native App',
     sidebarLabel: 'Choosing a provider',
     description:
       'Which of iCloud key-value, CloudKit or Google Drive to use, what each one costs the user, '
       + 'and which combinations make sense for cross-platform apps.',
     file: 'docs/choosing-a-provider.md',
+  },
+  {
+    id: 'guides/save-data-to-icloud-and-google-drive',
+    category: 'Getting started',
+    title: 'Save app data to iCloud and Google Drive',
+    searchTitle: 'React Native iCloud: Save App Data to iCloud and Drive',
+    sidebarLabel: 'Guide: save app data',
+    description:
+      'How to save app data to iCloud and Google Drive from React Native or Expo: which cloud for which data, '
+      + 'setup, code, and a restore that loses nothing.',
+    file: 'docs/guides/save-data-to-icloud-and-google-drive.md',
   },
   {
     id: 'example-app',
@@ -110,6 +126,7 @@ export const PAGES = [
     id: 'providers/icloud-kv',
     category: 'Providers',
     title: 'iCloud key-value store',
+    searchTitle: 'iCloud Key-Value Store in React Native: Limits and Events',
     sidebarLabel: 'iCloud key-value store',
     description:
       'NSUbiquitousKeyValueStore in React Native: zero-friction sync across a user\'s Apple devices, '
@@ -120,6 +137,7 @@ export const PAGES = [
     id: 'providers/cloudkit',
     category: 'Providers',
     title: 'CloudKit',
+    searchTitle: 'CloudKit in React Native: iOS, Android and Web',
     sidebarLabel: 'CloudKit',
     description:
       'CloudKit records, custom zones and CKAsset uploads from React Native - natively on Apple '
@@ -130,6 +148,7 @@ export const PAGES = [
     id: 'providers/icloud-drive',
     category: 'Providers',
     title: 'iCloud Drive',
+    searchTitle: 'Save Files to iCloud Drive from React Native',
     sidebarLabel: 'iCloud Drive',
     description:
       'Files in the user\'s own iCloud Drive from React Native - visible in Files.app, synced '
@@ -140,6 +159,7 @@ export const PAGES = [
     id: 'providers/google-drive',
     category: 'Providers',
     title: 'Google Drive',
+    searchTitle: 'Google Drive appDataFolder in React Native',
     sidebarLabel: 'Google Drive',
     description:
       "Google Drive's hidden appDataFolder from React Native: identical behaviour on iOS, Android "
@@ -233,7 +253,9 @@ export const PAGES = [
     category: 'Reference',
     title: 'Platform Notes',
     sidebarLabel: 'Platform Notes',
-    description: 'iOS entitlements, CloudKit on Android, web support and the two architectures.',
+    description:
+      'Platform notes of react-native-cloud-sync: the iCloud entitlements on iOS, CloudKit on Android, '
+      + 'web support, and the old and new architecture of React Native.',
     file: 'docs/PLATFORM_NOTES.md',
   },
   {
@@ -348,7 +370,7 @@ function rewriteLinks (markdown, ownerByAnchor, page) {
   // Links between doc files are relative on GitHub (../errors.md) but must be
   // site-relative here (/errors). Strip the extension and any leading ../.
   const docLink = markdown.replace(
-    /\]\((?:\.\.\/)*((?:providers\/)?[A-Za-z0-9_-]+)\.md(#[a-zA-Z0-9_-]+)?\)/g,
+    /\]\((?:\.\.\/)*((?:(?:providers|guides)\/)?[A-Za-z0-9_-]+)\.md(#[a-zA-Z0-9_-]+)?\)/g,
     (whole, target, hash) => {
       const id = idByFile.get(`${target}.md`)
       if (id == null) return whole

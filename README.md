@@ -10,14 +10,15 @@
   <a href="https://github.com/sponsors/kesha-antonov"><img src="https://img.shields.io/badge/sponsor-%E2%9D%A4-ea4aaa.svg?logo=github-sponsors" alt="Sponsor this project" /></a>
 </p>
 
-<h1 align="center">react-native-cloud-sync</h1>
+<h1 align="center">React Native Cloud Sync</h1>
 
 <p align="center">
-  iCloud key-value store, CloudKit, iCloud Drive and Google Drive behind one API - iOS, Android, web, both architectures.
+  Save app data to iCloud and Google Drive from React Native and Expo. The iCloud key-value store, CloudKit, iCloud Drive and Google Drive behind one API - iOS, Android, web, both architectures.
 </p>
 
 <p align="center">
   <a href="https://kesha-antonov.com/react-native-cloud-sync">Documentation</a> ·
+  <a href="https://kesha-antonov.com/react-native-cloud-sync/guides/save-data-to-icloud-and-google-drive">Guide: save app data</a> ·
   <a href="https://kesha-antonov.com/react-native-cloud-sync/comparison">Comparison</a> ·
   <a href="https://kesha-antonov.com/react-native-cloud-sync/api">API</a> ·
   <a href="https://kesha-antonov.com/react-native-cloud-sync/platform-notes">Platform Notes</a>
@@ -146,16 +147,18 @@ This package is a wrapper. When something behaves unexpectedly, check Apple's or
 | Encryption seam | ✅ | - | - | - | - | - |
 | Exported test harness | ✅ | - | - | ⚠️ [[7]](#note-7) | - | - |
 | Mac Catalyst | ✅ | - | - | ⚠️ | - | - |
-| Actively maintained | ✅ | ✅ | ✅ | ❌ [[8]](#note-8) | ❌ [[5]](#note-5) | ❌ |
+| Actively maintained | ✅ | ✅ | ✅ | ⚠️ [[8]](#note-8) | ⚠️ [[5]](#note-5) | ❌ |
+
+Maintenance, npm versions and notes 1, 2, 5 and 8 checked on 28.12.2026.
 
 <a id="note-1"></a>**[1]** expo-cloudkit's README: Android throws `CloudKitNotSupportedError` on every call.  
-<a id="note-2"></a>**[2]** Google Drive support is text-based only.  
+<a id="note-2"></a>**[2]** Text only in a browser: binary files need iOS or Android.  
 <a id="note-3"></a>**[3]** Via the Expo Modules API; pulls in `expo-modules-core`.  
 <a id="note-4"></a>**[4]** Fires before JS binds the emitter, crashing with `std::bad_function_call` (SIGABRT); hit three times.  
-<a id="note-5"></a>**[5]** One version ever shipped; the change-listener PR has sat open since February.  
+<a id="note-5"></a>**[5]** The change listener was merged on 25.11.2026 and is not in the version on npm, 0.1.1 of 13.01.2026.  
 <a id="note-6"></a>**[6]** Field type is `string | number | null`, so it can't hold binary data.  
 <a id="note-7"></a>**[7]** A mock factory exists, but isn't exported or documented.  
-<a id="note-8"></a>**[8]** No commits since April; the last four releases shipped with Swift that didn't compile.  
+<a id="note-8"></a>**[8]** One release after April 2026: 0.20.9 of 17.12.2026, which changes how it is published and not the code.  
 <a id="note-9"></a>**[9]** `CKAsset` on Apple platforms; CloudKit Web Services' upload-token protocol on Android/web, capped at 15 MB by CloudKit. Use [`googleDriveFiles`](https://kesha-antonov.com/react-native-cloud-sync/providers/google-drive#large-files) for anything bigger; it chunks and resumes the same way.
 
 [kuatsu]: https://github.com/kuatsu/react-native-cloud-storage
@@ -241,7 +244,7 @@ await icloudKV.setItem('settings/theme', 'dark')
 const theme = await icloudKV.getItem('settings/theme')
 // null means the key does not exist. Nothing else returns null.
 
-icloudKV.onRemoteChange(({ keys }) => reload(keys))
+icloudKV.onRemoteChange?.(({ keys }) => reload(keys))
 ```
 
 [Full guide](https://kesha-antonov.com/react-native-cloud-sync/providers/icloud-kv)
