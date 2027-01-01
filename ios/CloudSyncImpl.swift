@@ -1601,6 +1601,59 @@ import Foundation
         }
     }
 
+    /// Every record of one type in the default zone, by name.
+    ///
+    /// By a query: the default zone has no change feed. CloudKit refuses it for
+    /// a record type without a queryable index on `recordName`.
+    @objc public func ckQueryRecordNames(
+        _ recordType: String,
+        resolve: @escaping (Any?) -> Void,
+        reject: @escaping (String, String, NSError?) -> Void
+    ) {
+        do {
+            let database = try requireDatabase()
+            try Self.validateRecordType(recordType)
+            // CloudKit calls an operation's blocks one after another, and the
+            // next page is asked for after the last block, so these need no lock.
+            var names: [String] = []
+            var failure: Error?
+
+            // A page comes with a cursor for the rest. Stopping at the first
+            // would leave names out, and `migrate()` copies what is listed.
+            func run(_ operation: CKQueryOperation) {
+                Self.expedite(operation)
+                operation.zoneID = CKRecordZone.default().zoneID
+                operation.desiredKeys = []
+                operation.recordMatchedBlock = { recordID, result in
+                    switch result {
+                    case .success: names.append(recordID.recordName)
+                    case let .failure(error): failure = failure ?? error
+                    }
+                }
+                operation.queryResultBlock = { result in
+                    if case let .success(cursor?) = result, failure == nil {
+                        run(CKQueryOperation(cursor: cursor))
+                        return
+                    }
+                    if case let .failure(error) = result { failure = error }
+                    // No record of this type was ever saved, so there is none to list.
+                    if let error = failure, (error as? CKError)?.code != .unknownItem {
+                        let mapped = CloudSyncError.from(error)
+                        reject(mapped.code, mapped.message, mapped.asNSError)
+                        return
+                    }
+                    resolve(names)
+                }
+                database.add(operation)
+            }
+
+            run(CKQueryOperation(query: CKQuery(recordType: recordType, predicate: NSPredicate(value: true))))
+        } catch {
+            let mapped = CloudSyncError.from(error)
+            reject(mapped.code, mapped.message, mapped.asNSError)
+        }
+    }
+
     private let zoneFeeds = ZoneFeeds(
         // Not worth a backup, and the system may take it when space runs out.
         folder: folder(in: .cachesDirectory)?.appendingPathComponent("feeds", isDirectory: true),

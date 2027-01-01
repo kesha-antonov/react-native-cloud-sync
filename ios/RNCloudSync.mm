@@ -556,6 +556,19 @@ RCT_EXPORT_METHOD(ckListRecordNames:(NSString *)recordType zoneName:(NSString *)
 }
 #endif
 
+- (void)ckQueryRecordNames:(NSString *)recordType resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+    RNCS_STRING(recordType)
+    [CloudSyncImpl.shared ckQueryRecordNames:recordType resolve:resolve reject:reject];
+}
+
+#ifndef RCT_NEW_ARCH_ENABLED
+RCT_EXPORT_METHOD(ckQueryRecordNames:(NSString *)recordType resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+    [self ckQueryRecordNames:recordType resolve:resolve reject:reject];
+}
+#endif
+
 - (void)ckCreateZone:(NSString *)zoneName resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
 {
     RNCS_STRING(zoneName)

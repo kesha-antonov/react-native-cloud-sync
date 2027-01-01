@@ -35,7 +35,35 @@ On Apple platforms only the first listing on a device is slow, in a zone with a 
 
 ## CloudKit values saved by an earlier version are not found
 
-Up to 0.6.0 the key-value records were in the default zone. They are now in [a zone of their own](providers/cloudkit.md#where-the-records-are), and the old ones are not read. They are still in the user's database: an app that needs them can read them with the earlier version and save them again with this one.
+Up to 0.6.0 the key-value records were in the default zone. They are now in [a zone of their own](providers/cloudkit.md#where-the-records-are), and the old ones are not read. They are still in the user's database, and since 0.7.1 the provider `cloudKitDefaultZone` reaches them. Copy them once:
+
+```ts
+import { cloudKit, createCloudStore } from 'react-native-cloud-sync'
+
+const store = createCloudStore({ providers: ['cloudKit'] })
+
+// Without the filter an old value would replace one saved since the update.
+const present = new Set(await cloudKit.getAllKeys())
+const { failed } = await store.migrate({
+  from: 'cloudKitDefaultZone',
+  to: 'cloudKit',
+  filter: key => !present.has(key),
+})
+```
+
+Remember that it is done once `failed` is empty. Run again later, it would bring back keys the user has removed in the meantime.
+
+`migrate()` lists the old keys with a query, and CloudKit refuses it without [a queryable index on `recordName`](providers/cloudkit.md#the-index-for-getallkeys), on Apple platforms as well. If you know your keys, you need no index:
+
+```ts
+import { cloudKit, cloudKitDefaultZone } from 'react-native-cloud-sync'
+
+const value = await cloudKit.getItem('settings') ?? await cloudKitDefaultZone.getItem('settings')
+```
+
+An app of yours on 0.6.0 or earlier sees only the default zone. While your users may have one on another device, keep saving there what it has to find.
+
+Records of `cloudKitEncrypted` moved too, and `cloudKitDefaultZone` does not read those.
 
 Assets and backups did not move. Their records are deleted with `cloudKitAssets.remove()` and `cloudKitBackup.remove()`, no longer with `cloudKit.removeItem()`.
 

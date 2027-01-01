@@ -27,6 +27,7 @@ import type {
 import type { AssetProgressNativeEvent } from '../specs/NativeRNCloudSync'
 
 const NAME = 'cloudKit' as const
+const DEFAULT_ZONE_NAME = 'cloudKitDefaultZone' as const
 const RECORD_TYPE = 'KVBlob'
 
 /** Bytes of a downloaded asset handed to the file adapter at once. */
@@ -90,25 +91,29 @@ function plainKeys(names: string[]): string[] {
   return names.filter(n => !n.startsWith(ENCRYPTED_RECORD_PREFIX))
 }
 
-/** The key-value calls natively, through the framework. */
-const nativeCalls: KeyValueCalls<unknown> = {
-  getItem: key => orNull(requireNativeModule().ckGetRecord(RECORD_TYPE, key, KV_ZONE, false)),
-  getItemWithMeta: async key => (await getNativeRecords(RECORD_TYPE, [key], false, NAME))[0],
-  setItem: (key, value) => requireNativeModule().ckSaveRecord(RECORD_TYPE, key, value, KV_ZONE, false),
-  removeItem: async (key) => {
-    await requireNativeModule().ckDeleteRecord(key, KV_ZONE)
-  },
-  multiGet: async keys => (await getNativeRecords(RECORD_TYPE, keys, false, NAME)).map(r => r?.value ?? null),
-  multiGetWithMeta: keys => getNativeRecords(RECORD_TYPE, keys, false, NAME),
-  multiSet: async (entries) => {
-    if (entries.length === 0) return
-    throwIfFailed(await requireNativeModule().ckSaveRecords(
-      RECORD_TYPE, entries.map(([key]) => key), entries.map(([, value]) => value), KV_ZONE, false
-    ), NAME)
-  },
-  multiRemove: async (keys) => {
-    if (keys.length > 0) throwIfFailed(await requireNativeModule().ckDeleteRecords(keys, KV_ZONE), NAME)
-  },
+/** The key-value calls natively, through the framework. `zone` is null for the default one. */
+function nativeCalls(name: ProviderName, zone: string | null): KeyValueCalls<unknown> {
+  const read = (keys: string[]): ReturnType<typeof getNativeRecords> =>
+    getNativeRecords(RECORD_TYPE, keys, false, name, { zone })
+  return {
+    getItem: key => orNull(requireNativeModule().ckGetRecord(RECORD_TYPE, key, zone, false)),
+    getItemWithMeta: async key => (await read([key]))[0],
+    setItem: (key, value) => requireNativeModule().ckSaveRecord(RECORD_TYPE, key, value, zone, false),
+    removeItem: async (key) => {
+      await requireNativeModule().ckDeleteRecord(key, zone)
+    },
+    multiGet: async keys => (await read(keys)).map(r => r?.value ?? null),
+    multiGetWithMeta: read,
+    multiSet: async (entries) => {
+      if (entries.length === 0) return
+      throwIfFailed(await requireNativeModule().ckSaveRecords(
+        RECORD_TYPE, entries.map(([key]) => key), entries.map(([, value]) => value), zone, false
+      ), name)
+    },
+    multiRemove: async (keys) => {
+      if (keys.length > 0) throwIfFailed(await requireNativeModule().ckDeleteRecords(keys, zone), name)
+    },
+  }
 }
 
 /** The same through a REST client. */
@@ -142,25 +147,37 @@ interface KeyAccess {
 }
 
 const nativeAccess: KeyAccess = {
-  calls: gatherNative(nativeCalls, NAME),
+  calls: gatherNative(nativeCalls(NAME, KV_ZONE), NAME),
   list: () => readForAccount(() => requireNativeModule().ckListRecordNames(RECORD_TYPE, KV_ZONE), NAME),
 }
 
-const restAccess = new WeakMap<CloudKitRestClient, KeyAccess>()
+/** The default zone has no change feed, so there the names come from a query. */
+const nativeDefaultZoneAccess: KeyAccess = {
+  calls: gatherNative(nativeCalls(DEFAULT_ZONE_NAME, null), DEFAULT_ZONE_NAME),
+  list: () => readForAccount(() => requireNativeModule().ckQueryRecordNames(RECORD_TYPE), DEFAULT_ZONE_NAME),
+}
 
-/** One per client, so that a provider and what its `forCurrentAccount` returns share their requests. */
-function accessThrough(client: CloudKitRestClient): KeyAccess {
-  const known = restAccess.get(client)
+const restAccess = new WeakMap<CloudKitRestClient, KeyAccess>()
+const restDefaultZoneAccess = new WeakMap<CloudKitRestClient, KeyAccess>()
+
+/**
+ * One per client and zone, so that a provider and what its `forCurrentAccount`
+ * returns share their requests. The zones share the client, because CloudKit
+ * takes each web auth token once.
+ */
+function accessThrough(client: CloudKitRestClient, defaultZone = false): KeyAccess {
+  const accesses = defaultZone ? restDefaultZoneAccess : restAccess
+  const known = accesses.get(client)
   if (known != null) return known
   const access: KeyAccess = {
     // The client has one request on its way at a time, so what is asked for
     // meanwhile has to wait in any case.
     calls: coalesceKeyValue(restCalls(client), { atOnce: { reads: 1, writes: 1 }, signInOf: pin => pin.session }),
     list: pin => client.queryRecordNames(RECORD_TYPE, pin),
-    begin: () => client.begin(),
+    begin: () => client.begin(defaultZone),
     assertStillThere: pin => client.assertStillThere(pin),
   }
-  restAccess.set(client, access)
+  accesses.set(client, access)
   return access
 }
 
@@ -208,10 +225,13 @@ function keyValue(name: ProviderName, access: () => KeyAccess, pin?: CloudKitPin
 }
 
 /** The methods of a provider that goes through `client`, for the sign-in of this moment. */
-function boundTo(client: CloudKitRestClient, name: ProviderName): Binding {
-  const pin = client.begin()
+function boundTo(client: CloudKitRestClient, name: ProviderName, defaultZone = false): Binding {
+  const pin = client.begin(defaultZone)
   return {
-    methods: { ...keyValue(name, () => accessThrough(client), pin), getAccountId: () => client.getAccountId(pin) },
+    methods: {
+      ...keyValue(name, () => accessThrough(client, defaultZone), pin),
+      getAccountId: () => client.getAccountId(pin),
+    },
     signIn: () => client.signInOf(pin),
     isSignedIn: () => client.wasSignedIn(pin),
   }
@@ -322,6 +342,51 @@ export const cloudKit: CloudProvider = withAccountViews({
 function onNativeAccountChange(listener: (e: AccountChangeEvent) => void): Unsubscribe {
   noteCloudKitUser()
   return subscribeAccountEvents(NAME, NAME, listener)
+}
+
+/**
+ * The records `cloudKit` had up to 0.6.0, which are in CloudKit's default zone.
+ *
+ * `cloudKit` keeps its records in a zone of their own since 0.7.0 and does not
+ * look anywhere else. This is for an app that has released an earlier version:
+ * to bring the records over with `migrate()`, or to go on with the old place
+ * while users still have such a version on another device.
+ *
+ * Everything but the zone is as for `cloudKit`, with two differences. The
+ * default zone has no change feed, so `getAllKeys()` is a query, which CloudKit
+ * answers only with a queryable index on `recordName`. And assets and backups
+ * are in this zone too, so `removeItem()` with the name of one deletes it.
+ */
+export const cloudKitDefaultZone: CloudProvider = withAccountViews({
+  name: DEFAULT_ZONE_NAME,
+  isAvailable: () => cloudKit.isAvailable(),
+  getAccountStatus: () => named(DEFAULT_ZONE_NAME, () => cloudKit.getAccountStatus()),
+  getAccountId: () => named(DEFAULT_ZONE_NAME, () => cloudKit.getAccountId!()),
+
+  ...keyValue(DEFAULT_ZONE_NAME, () => (
+    isNative() ? nativeDefaultZoneAccess : accessThrough(getCloudKitClient(), true)
+  )),
+
+  clearCaches: () => cloudKit.clearCaches?.(),
+
+  get onAccountChange(): CloudProvider['onAccountChange'] {
+    return isNative() ? onNativeDefaultZoneAccountChange : undefined
+  },
+}, () => (isNative() || !isCloudKitConfigured() ? null : boundTo(getCloudKitClient(), DEFAULT_ZONE_NAME, true)))
+
+function onNativeDefaultZoneAccountChange(listener: (e: AccountChangeEvent) => void): Unsubscribe {
+  noteCloudKitUser()
+  return subscribeAccountEvents(NAME, DEFAULT_ZONE_NAME, listener)
+}
+
+/** Puts the provider's own name on the errors of a call that goes through another one. */
+async function named<T>(name: ProviderName, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call()
+  }
+  catch (e) {
+    throw errorFrom(e, name)
+  }
 }
 
 /**

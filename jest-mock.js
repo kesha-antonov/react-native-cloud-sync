@@ -45,6 +45,7 @@ const mockModule = {
   ckSaveRecords: jest.fn(() => Promise.resolve([])),
   ckDeleteRecords: jest.fn(() => Promise.resolve([])),
   ckListRecordNames: jest.fn(() => Promise.resolve([])),
+  ckQueryRecordNames: jest.fn(() => Promise.resolve([])),
   ckCreateZone: jest.fn(() => Promise.resolve()),
   ckDeleteZone: jest.fn(() => Promise.resolve()),
   ckListZones: jest.fn(() => Promise.resolve([])),

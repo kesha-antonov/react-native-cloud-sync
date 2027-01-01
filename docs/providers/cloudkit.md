@@ -37,7 +37,7 @@ Development adds fields on first write. Production only has what you deploy with
 
 ### The index for `getAllKeys()`
 
-An app for Apple platforms needs none: `getItem`, `setItem` and `removeItem` address records by name, and `getAllKeys()` reads the zone's [change feed](#how-the-keys-are-listed).
+An app for Apple platforms needs none for `cloudKit`: `getItem`, `setItem` and `removeItem` address records by name, and `getAllKeys()` reads the zone's [change feed](#how-the-keys-are-listed).
 
 Add it if you use CloudKit [on Android or the web](#setup-on-android-and-web). There `getAllKeys()` runs a query (`/records/query`), and CloudKit refuses to query a record type without a queryable index on `recordName`. A new container has none. In the Console, under **Indexes** for `KVBlob`, add:
 
@@ -130,6 +130,8 @@ Concurrent writes are last-write-wins on both paths (native `.changedKeys`, REST
 ### Where the records are
 
 Key-value records, plain and [encrypted](../encryption.md#cloudkits-native-encryption), live in a [record zone][ckzone] named `RNCloudSync`, on both paths. CloudKit works through a batch much faster there than in the default zone: measured on an iPhone, 200 records are saved in about 1.5 seconds instead of 17, and deleted in 8 instead of 25.
+
+Up to 0.6.0 they were in the default zone. `cloudKitDefaultZone` is the same provider for the records there, see [how to bring them over](../troubleshooting.md#cloudkit-values-saved-by-an-earlier-version-are-not-found). Assets and backups are in the default zone too, so do not remove their records through it.
 
 There is nothing to set up. The first save of a user makes the zone, once. Until then it does not exist, and a read, a delete and `getAllKeys()` treat that as an empty store. The same goes after the user deletes the app's iCloud data in Settings.
 

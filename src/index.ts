@@ -13,6 +13,7 @@ export {
 } from './providers/icloudKV'
 export {
   cloudKit,
+  cloudKitDefaultZone,
   createCloudKitProvider,
   zones as cloudKitZones,
   assets as cloudKitAssets

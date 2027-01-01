@@ -20,6 +20,7 @@ Five providers, each usable directly; four also work through the [store facade](
 |---|:---:|:---:|:---:|
 | `icloudKV` | native | - | - |
 | `cloudKit` | native | REST | REST |
+| `cloudKitDefaultZone` | native | REST | REST |
 | `cloudKitEncrypted` | native | - | - |
 | `icloudDocuments` | native | - | - |
 | `googleDrive` | REST | REST | REST |
@@ -35,6 +36,10 @@ No sign-in, consent screen or account picker; the only provider usable from a co
 ### `cloudKit`
 
 The only provider that reaches the same private database from iOS, Android and web. No UI on Apple. On Android/web it needs an interactive Apple ID sign-in whose token expires after 30 minutes to 2 weeks, with no refresh (see [the constraint](providers/cloudkit.md#the-constraint-on-android-and-web)). Use it there for a deliberate import ("bring my iPhone data over"), not background backup.
+
+### `cloudKitDefaultZone`
+
+Only for an app that was released with 0.6.0 or earlier: it reaches the records `cloudKit` had then. See [how to bring them over](troubleshooting.md#cloudkit-values-saved-by-an-earlier-version-are-not-found).
 
 ### `cloudKitEncrypted`
 

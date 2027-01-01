@@ -69,15 +69,15 @@ function assertNative(): void {
 const calls = gatherNative({
   getItem: key => orNull(requireNativeModule().ckGetRecord(RECORD_TYPE, toRecordName(key), KV_ZONE, true)),
   getItemWithMeta: async key =>
-    (await getNativeRecords(RECORD_TYPE, [toRecordName(key)], true, NAME, toKey))[0],
+    (await getNativeRecords(RECORD_TYPE, [toRecordName(key)], true, NAME, { toKey }))[0],
   setItem: (key, value) =>
     requireNativeModule().ckSaveRecord(RECORD_TYPE, toRecordName(key), value, KV_ZONE, true),
   removeItem: async (key) => {
     await requireNativeModule().ckDeleteRecord(toRecordName(key), KV_ZONE)
   },
   multiGet: async keys =>
-    (await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey)).map(r => r?.value ?? null),
-  multiGetWithMeta: keys => getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, toKey),
+    (await getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, { toKey })).map(r => r?.value ?? null),
+  multiGetWithMeta: keys => getNativeRecords(RECORD_TYPE, keys.map(toRecordName), true, NAME, { toKey }),
   multiSet: async (entries) => {
     if (entries.length === 0) return
     throwIfFailed(await requireNativeModule().ckSaveRecords(

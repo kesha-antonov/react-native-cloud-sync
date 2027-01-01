@@ -44,7 +44,7 @@ const SAFE_KEY = /^[A-Za-z0-9._-]+$/
 const RESERVED_PREFIX = '_'
 
 /** Providers whose keys become CloudKit record names. */
-const CLOUDKIT_PROVIDERS: readonly ProviderName[] = ['cloudKit', 'cloudKitEncrypted']
+const CLOUDKIT_PROVIDERS: readonly ProviderName[] = ['cloudKit', 'cloudKitDefaultZone', 'cloudKitEncrypted']
 
 function usesCloudKit(providers: readonly ProviderName[]): ProviderName | null {
   return providers.find(p => CLOUDKIT_PROVIDERS.includes(p)) ?? null

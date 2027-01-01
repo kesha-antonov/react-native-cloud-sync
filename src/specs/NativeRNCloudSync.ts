@@ -195,6 +195,8 @@ export interface Spec extends TurboModule {
   ) => Promise<BatchFailureNative[]>
   ckDeleteRecords: (recordNames: string[], zoneName: string | null) => Promise<BatchFailureNative[]>
   ckListRecordNames: (recordType: string, zoneName: string) => Promise<string[]>
+  /** The names of every record of a type in the default zone. Needs a queryable index on `recordName`. */
+  ckQueryRecordNames: (recordType: string) => Promise<string[]>
 
   ckCreateZone: (zoneName: string) => Promise<void>
   ckDeleteZone: (zoneName: string) => Promise<void>

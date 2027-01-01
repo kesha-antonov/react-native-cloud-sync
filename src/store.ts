@@ -1,5 +1,5 @@
 import { icloudKV } from './providers/icloudKV'
-import { cloudKit } from './providers/cloudKit'
+import { cloudKit, cloudKitDefaultZone } from './providers/cloudKit'
 import { cloudKitEncrypted } from './providers/cloudKitEncrypted'
 import { googleDrive } from './providers/googleDrive'
 import { areOfOneSignIn, isNobodys } from './internal/accountViews'
@@ -214,12 +214,15 @@ interface Outdone {
 const BUILT_IN: Record<string, CloudProvider> = {
   icloudKV,
   cloudKit,
+  cloudKitDefaultZone,
   cloudKitEncrypted,
   googleDrive,
 }
 
 /** Natively all of them go by the iCloud account of the device. */
-const APPLE_PROVIDERS: ReadonlySet<ProviderName> = new Set(['icloudKV', 'cloudKit', 'cloudKitEncrypted'])
+const APPLE_PROVIDERS: ReadonlySet<ProviderName> = new Set([
+  'icloudKV', 'cloudKit', 'cloudKitDefaultZone', 'cloudKitEncrypted',
+])
 
 export interface MigrateOptions {
   from: ProviderName
@@ -2401,7 +2404,7 @@ export function createCloudStore(
     if (tiering == null) return null
     if (name === 'icloudKV') return tiering.kvMaxBytes
     // Encrypted records are still CKRecords, under the same 1 MB ceiling.
-    if (name === 'cloudKit' || name === 'cloudKitEncrypted') return tiering.recordMaxBytes
+    if (name !== 'icloudKV' && APPLE_PROVIDERS.has(name)) return tiering.recordMaxBytes
     return null
   }
 

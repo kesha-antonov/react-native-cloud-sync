@@ -149,6 +149,8 @@ export interface CloudKitPin {
   readonly session: Promise<number>
   /** Who the app said was signed in at that moment, where it says. */
   readonly account?: Promise<string | null>
+  /** The key-value calls are about the default zone, where the records were up to 0.6.0. */
+  readonly defaultZone?: boolean
 }
 
 /** The session number while nobody has signed in. The first sign-in is number 1. */
@@ -398,7 +400,7 @@ export class CloudKitRestClient {
    * operation began earlier than the call. The app is asked for its token
    * before this returns.
    */
-  begin(): CloudKitPin {
+  begin(defaultZone = false): CloudKitPin {
     const account = this.config.getAccountId == null ? undefined : this.askApp()
     const session = this.config.apiToken
       // Notices a sign-in the app has made since the last request.
@@ -408,7 +410,7 @@ export class CloudKitRestClient {
     // which is not the same as nobody ever will.
     account?.catch(() => undefined)
     session.catch(() => undefined)
-    return { account, session }
+    return { account, session, defaultZone }
   }
 
   private async requireSignIn(): Promise<SignIn> {
@@ -665,6 +667,9 @@ export class CloudKitRestClient {
   private async inZone(
     pin: CloudKitPin, path: string, body: Record<string, unknown>, creates = false
   ): Promise<Answered | null> {
+    // That one is always there.
+    if (pin.defaultZone) return await this.post(pin, path, body)
+
     const session = await pin.session
     const send = async (): Promise<Answered> => await this.post(pin, path, { ...body, zoneID: KV_ZONE_ID })
 
@@ -1275,6 +1280,8 @@ export class CloudKitRestClient {
    * zone's change feed, which needs none.
    */
   async queryRecordNames(recordType = RECORD_TYPE_DEFAULT, pin = this.begin()): Promise<string[]> {
+    // The default zone has no change feed to fall back on.
+    if (pin.defaultZone) return await this.queriedRecordNames(pin, recordType)
     if (this.unindexed.has(recordType)) return await this.changedRecordNames(pin, recordType)
 
     let pages = 0
@@ -1301,7 +1308,7 @@ export class CloudKitRestClient {
     }
   }
 
-  private async queriedRecordNames(pin: CloudKitPin, recordType: string, onPage: () => void): Promise<string[]> {
+  private async queriedRecordNames(pin: CloudKitPin, recordType: string, onPage?: () => void): Promise<string[]> {
     const names: string[] = []
     const seenMarkers = new Set<string>()
     let continuationMarker: string | undefined
@@ -1321,7 +1328,7 @@ export class CloudKitRestClient {
         ...(continuationMarker != null ? { continuationMarker } : {}),
       })
 
-      onPage()
+      onPage?.()
       for (const record of json.records ?? [])
         if (typeof record.recordName === 'string') names.push(record.recordName)
 

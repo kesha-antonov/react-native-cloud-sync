@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 - 2027-01-01
+
+CloudKit records saved by 0.6.0 and earlier can be read again. Rebuild the native app: the JavaScript calls a new native method.
+
+### Added
+
+- `cloudKitDefaultZone`, a provider for the key-value records that `cloudKit` kept in CloudKit's default zone up to 0.6.0. Bring them over with `migrate()`, or go on using them while your users still have an older version of the app on another device. See [how to bring them over](docs/troubleshooting.md#cloudkit-values-saved-by-an-earlier-version-are-not-found)
+
 ## 0.7.0 - 2026-12-27
 
 Many fixes for lost data and for devices that several people use, and much faster CloudKit. On an iPhone, 50 single CloudKit saves made at once take about 1 second. Sent one by one they took 36.

@@ -29,10 +29,10 @@ export async function getNativeRecords(
   names: string[],
   encrypted: boolean,
   provider: ProviderName,
-  toKey?: (name: string) => string
+  { toKey, zone = KV_ZONE }: { toKey?: (name: string) => string; zone?: string | null } = {}
 ): Promise<(ValueWithMeta | null)[]> {
   if (names.length === 0) return []
-  const records = await requireNativeModule().ckGetRecords(recordType, names, KV_ZONE, encrypted)
+  const records = await requireNativeModule().ckGetRecords(recordType, names, zone, encrypted)
   throwIfFailed(records.filter(isFailure), provider, toKey)
 
   const byName = new Map(records.map(r => [r.key, r]))

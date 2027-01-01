@@ -120,6 +120,10 @@ interface DriveFileProgressEvent {
 
 Needs `configureGoogleDriveFiles` (see below), or rejects with `ERR_CONTAINER_MISCONFIGURED`.
 
+## `cloudKitDefaultZone`
+
+`cloudKit` for the records that 0.6.0 and earlier saved, which are in CloudKit's default zone. The methods are the same. `getAllKeys()` needs [an index](providers/cloudkit.md#the-index-for-getallkeys) on every platform. See [how to bring the records over](troubleshooting.md#cloudkit-values-saved-by-an-earlier-version-are-not-found).
+
 ## `cloudKitEncrypted`
 
 CloudKit's own end-to-end encryption via `CKRecord.encryptedValues`, as a regular `CloudProvider`.
@@ -566,7 +570,8 @@ type ChangeReason =
   | 'serverChange' | 'initialSync' | 'quotaViolation'
   | 'accountChange' | 'unknown'
 
-type BuiltInProviderName = 'icloudKV' | 'cloudKit' | 'cloudKitEncrypted' | 'googleDrive' | 'memory'
+type BuiltInProviderName =
+  | 'icloudKV' | 'cloudKit' | 'cloudKitDefaultZone' | 'cloudKitEncrypted' | 'googleDrive' | 'memory'
 type ProviderName = BuiltInProviderName | (string & {})
 
 type WriteMode = 'failover' | 'mirror'

@@ -61,6 +61,7 @@ export type { AutoFlushConfig }
 export type BuiltInProviderName
   = | 'icloudKV'
     | 'cloudKit'
+    | 'cloudKitDefaultZone'
     | 'cloudKitEncrypted'
     | 'googleDrive'
     | 'memory'
